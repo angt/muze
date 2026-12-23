@@ -116,6 +116,9 @@ pub inline fn dot(comptime n: usize, code: *const Code, x: *const [256]i8) i32 {
     return @reduce(.Add, lo + hi);
 }
 
+// Distances in whole 2,112-byte Q2 groups. Zero disables prefetch.
+pub const distances = [_]u8{ 0, 1, 2, 4, 8 };
+
 pub const Mode = enum(u8) {
     planar,
     stripe2,
@@ -126,6 +129,14 @@ pub const Mode = enum(u8) {
     masked,
     ahead,
     _,
+
+    pub fn prefetches(mode: Mode) []const u8 {
+        return switch (mode) {
+            .ahead => distances[1..],
+            .masked => &distances,
+            else => distances[0..1],
+        };
+    }
 
     pub fn supports(mode: Mode, n: usize) bool {
         return switch (mode) {
@@ -212,14 +223,14 @@ pub const Stripe = extern struct {
         return madd(n, acc, w, @bitCast(@as(I, @splat(words[lane]))));
     }
 
-    pub fn mul(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime mode: Mode, x: []const Input, out: []f32, stride: usize) void {
+    pub fn mul(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, out: []f32, stride: usize) void {
         @setEvalBranchQuota(8192);
         if (mode == .mm4 and batch == 4) return mm4(groups, x, out, stride);
         const rows = if (mode == .half4 and batch == 4) 8 else 16;
-        inline for (0..16 / rows) |part| panel(groups, n, batch, rows, part * rows, mode, x, out, stride);
+        inline for (0..16 / rows) |part| panel(groups, n, batch, rows, part * rows, mode, ahead, x, out, stride);
     }
 
-    inline fn panel(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, comptime start: usize, comptime mode: Mode, x: []const Input, out: []f32, stride: usize) void {
+    inline fn panel(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, comptime start: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, out: []f32, stride: usize) void {
         const blocks = rows * 4 / n;
         const lanes = n / 4;
         const I = @Vector(lanes, i32);
@@ -233,9 +244,9 @@ pub const Stripe = extern struct {
         for (groups, 0..) |*group, g| {
             var a: [batch][blocks][chains]I = @splat(@splat(@splat(@splat(0))));
             for (0..8) |i| {
-                if (mode == .ahead and batch == 1 and g + 1 < groups.len) {
+                if (ahead != 0 and batch == 1 and g + ahead < groups.len) {
                     const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
-                    inline for (0..4 / step) |j| @prefetch(&groups[g + 1].codes[4 * i + j * step], .{});
+                    inline for (0..4 / step) |j| @prefetch(&groups[g + ahead].codes[4 * i + j * step], .{});
                 }
                 inline for (0..4) |j| {
                     inline for (0..blocks) |z| {

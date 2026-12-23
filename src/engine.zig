@@ -99,8 +99,8 @@ fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize,
     const tile = if (e.weights.stripes) null else L.tileRows(s.n, e.weights.packed_rows);
     // Ranking passes the kernel a slice starting at the first row of a tile.
     if (s.kind == .head) block = @max(block, tile orelse 16);
-    if (n < tune.cutoff) return Pool.matrix(k, tune.decode.bytes, @field(Pool.Mode, tune.decode.mode), block, tile, bytes, e.inputs[0..n], out, s.n);
-    return Pool.matrix(k, tune.prompt.bytes, @field(Pool.Mode, tune.prompt.mode), block, tile, bytes, e.inputs[0..n], out, s.n);
+    if (n < tune.cutoff) return Pool.matrix(k, tune.decode.bytes, @field(Pool.Mode, tune.decode.mode), tune.prefetch, block, tile, bytes, e.inputs[0..n], out, s.n);
+    return Pool.matrix(k, tune.prompt.bytes, @field(Pool.Mode, tune.prompt.mode), 0, block, tile, bytes, e.inputs[0..n], out, s.n);
 }
 
 fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void {

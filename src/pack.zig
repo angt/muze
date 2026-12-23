@@ -336,7 +336,7 @@ fn convert(io: Io, src: Io.File, dst: Io.File, header: *L.Header) !void {
 test "striped and planar kernels agree across a half-full final job" {
     const Pool = @import("pool.zig");
     const a = std.testing.allocator;
-    const k = 512;
+    const k = 9 * 256; // Exercise the furthest hint and the unprefetched tail.
     const rows = 192;
     const size = rows * k / 256 * 132;
     const planar = try a.alignedAlloc(u8, .@"64", size);
@@ -371,12 +371,14 @@ test "striped and planar kernels agree across a half-full final job" {
             if (width > q4.width) continue;
             inline for (std.enums.values(Pool.Mode)) |mode| {
                 if (comptime mode == .planar or !mode.supports(width)) continue;
-                @memset(&z, std.math.nan(f32));
-                pool.runMany(&.{
-                    Pool.matrix(k, width, mode, 32, tile, planar, inputs, &y, rows),
-                    Pool.matrix(k, width, mode, 128, null, striped, inputs, &z, rows),
-                });
-                try std.testing.expectEqualSlices(f32, &y, &z);
+                inline for (comptime mode.prefetches()) |ahead| {
+                    @memset(&z, std.math.nan(f32));
+                    pool.runMany(&.{
+                        Pool.matrix(k, width, mode, ahead, 32, tile, planar, inputs, &y, rows),
+                        Pool.matrix(k, width, mode, ahead, 128, null, striped, inputs, &z, rows),
+                    });
+                    try std.testing.expectEqualSlices(f32, &y, &z);
+                }
             }
         }
     }
@@ -471,11 +473,11 @@ test "fused vocabulary selection and logit export match full rows with a short t
     var pool: Pool = .{ .io = std.testing.io };
     try pool.start(&.{ 65535, 65535, 65535 });
     defer pool.stop();
-    pool.run(Pool.matrix(L.h, q4.width, .stripe4, 128, 64, planar, inputs, full, rows));
+    pool.run(Pool.matrix(L.h, q4.width, .stripe4, 0, 128, 64, planar, inputs, full, rows));
     for ([_]bool{ false, true }) |striped| {
         for (partial) |*top| top.* = .{ .limit = Sampler.k };
         @memset(dump, std.math.nan(f32));
-        var job = Pool.matrix(L.h, q4.width, .stripe4, 128, if (striped) null else 64, if (striped) stripes else planar, inputs, &.{}, rows);
+        var job = Pool.matrix(L.h, q4.width, .stripe4, 0, 128, if (striped) null else 64, if (striped) stripes else planar, inputs, &.{}, rows);
         job.head = .{ .partial = partial, .first = 0, .dump = dump };
         pool.run(job);
         for (dump, full[0..rows]) |got, raw| try std.testing.expectEqual(Sampler.cap(raw), got);

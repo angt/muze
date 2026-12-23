@@ -77,7 +77,7 @@ pub fn swiglu(gate: []f32, up: []const f32) void {
 pub const Mode = q4.Mode;
 
 // row_tile describes the planar Q1 file. Q2 always uses 16-row stripes.
-pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
+pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptime ahead: usize, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
     const reuse = switch (mode) {
         .stripe2, .masked, .ahead => 2,
         .stripe8 => 8,
@@ -110,7 +110,7 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, block: 
                 inline for (.{ 8, 4, 2, 1 }) |batch| {
                     if (batch > reuse) continue;
                     while (b + batch <= j.x.len) : (b += batch)
-                        q4.Stripe.mul(stripe, n, batch, mode, j.x[b..], j.out[b * j.stride + row ..], j.stride);
+                        q4.Stripe.mul(stripe, n, batch, mode, ahead, j.x[b..], j.out[b * j.stride + row ..], j.stride);
                 }
             }
         }
@@ -254,7 +254,7 @@ test "a streamed up slab only gates its own rows including a short last job" {
     }
     var gate: [stride * 2]f32 = @splat(2);
     var up: [stride * 2]f32 = @splat(0);
-    var task = matrix(6656, q4.width, .stripe2, 32, null, data, x, up[16..], stride);
+    var task = matrix(6656, q4.width, .stripe2, 0, 32, null, data, x, up[16..], stride);
     task.gate = gate[16..];
     var p: Pool = .{ .io = std.testing.io };
     p.run(task);

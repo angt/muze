@@ -17,6 +17,7 @@ comptime {
 
 const usage =
     \\muze [options] PROMPT
+    \\muze download
     \\muze bench [pp512 tg128] [--runs N] [--csv] [--model FILE] [--ram MiB]
     \\muze [--model FILE] --update | --repack
     \\
@@ -52,6 +53,8 @@ const Options = struct {
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
+        if (args.len > 1 and std.mem.eql(u8, args[1], "download"))
+            return if (args.len == 2) o else error.UnexpectedArgument;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
@@ -290,6 +293,15 @@ test "lookup matches prior text, overlaps periods and bounds speculative width" 
     try std.testing.expectEqualSlices(u32, &.{ 2, 1, 2, 1, 2, 1, 2 }, b[0..7]);
     try std.testing.expectEqual(1, lookup(&.{ 2, 2, 2 }, b[0..1]));
     try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--lookup", "17", "x" }));
+}
+
+test "download prepares only the default pack" {
+    const o = try Options.parse(&.{ "muze", "download" });
+    try std.testing.expectEqualStrings("muze.bin", o.file);
+    try std.testing.expect(o.text == null and !o.update and !o.repack);
+    try std.testing.expectError(error.UnexpectedArgument, Options.parse(&.{ "muze", "download", "--update" }));
+    try std.testing.expectError(error.UnexpectedArgument, Options.parse(&.{ "muze", "download", "--model", "file" }));
+    try std.testing.expectEqualStrings("download", (try Options.parse(&.{ "muze", "--", "download" })).text.?);
 }
 
 test "CLI separates prompts and tuning from runtime flags" {

@@ -14,10 +14,12 @@ const Pick = extern struct {
     bytes: u8,
     workers: u8,
     mode: Mode,
+    prefetch: u8 = 0,
     heads: u8 = 4,
     transpose: u8 = 0,
 
     fn valid(p: Pick, h: *const Host) bool {
+        if (std.mem.findScalar(u8, p.mode.prefetches(), p.prefetch) == null) return false;
         if (p.heads != 4 and p.heads != 8 or p.transpose > 1) return false;
         if (p.workers == 0 or p.workers > @min(h.cores.len, h.performance + h.efficiency)) return false;
         if (!std.math.isPowerOfTwo(p.rows) or p.rows < 8 or p.rows > 128) return false;
@@ -41,7 +43,7 @@ const Plan = extern struct {
     batch: u8 = 32,
 
     fn valid(p: Plan, h: *const Host) bool {
-        return p.decode.valid(h) and p.prompt.valid(h) and
+        return p.decode.valid(h) and p.prompt.valid(h) and p.prompt.prefetch == 0 and
             (p.decode.mode == .planar) == (p.prompt.mode == .planar) and
             p.cutoff >= 2 and p.cutoff <= 17 and
             (p.batch == 32 or p.batch == 64 or p.batch == 128);
@@ -96,13 +98,13 @@ const Fixture = struct {
             if (n > q4.width or (n == 16 and q4.width > 16)) continue;
             inline for (modes) |mode| {
                 if (comptime !mode.supports(n)) continue;
-                if (p.bytes == n and p.mode == mode) {
+                inline for (comptime mode.prefetches()) |ahead| if (p.bytes == n and p.mode == mode and p.prefetch == ahead) {
                     const r: usize = p.rows;
                     const tile: ?usize = if (mode == .planar) f.packed_rows orelse r else null;
-                    var gate = Pool.matrix(hdim, n, mode, r, tile, f.data[0..size], f.x, f.y, fdim);
-                    var up = Pool.matrix(hdim, n, mode, r, tile, f.data[size .. 2 * size], f.x, f.z, fdim);
-                    var down = Pool.matrix(fdim, n, mode, r, tile, f.data[2 * size .. 3 * size], f.x, f.y, hdim);
-                    var out = Pool.matrix(4096, n, mode, r, tile, f.data[3 * size ..], f.x, f.y, hdim);
+                    var gate = Pool.matrix(hdim, n, mode, ahead, r, tile, f.data[0..size], f.x, f.y, fdim);
+                    var up = Pool.matrix(hdim, n, mode, ahead, r, tile, f.data[size .. 2 * size], f.x, f.z, fdim);
+                    var down = Pool.matrix(fdim, n, mode, ahead, r, tile, f.data[2 * size .. 3 * size], f.x, f.y, hdim);
+                    var out = Pool.matrix(4096, n, mode, ahead, r, tile, f.data[3 * size ..], f.x, f.y, hdim);
                     if (full) gate.up = &up;
                     var times: [5]i64 = undefined;
                     const reps: usize = if (full) 5 else 3;
@@ -125,7 +127,7 @@ const Fixture = struct {
                         if (i != 0) times[i - 1] = start.untilNow(pool.io, .awake).toMicroseconds();
                     }
                     return median(times[0..reps]);
-                }
+                };
             }
         }
         unreachable;
@@ -156,7 +158,7 @@ fn race(io: Io, h: *const Host, fixture: Fixture, prompt: bool, packed_rows: ?u8
             const group = &winners[@intFromBool(mode != .planar)];
             for (widths) |n| {
                 for ([_]u8{ 8, 16, 32, 64, 128 }) |rows| {
-                    const p = Pick{ .rows = rows, .bytes = n, .workers = @intCast(threads), .mode = mode };
+                    const p = Pick{ .rows = rows, .bytes = n, .workers = @intCast(threads), .mode = mode, .prefetch = mode.prefetches()[0] };
                     if (!p.valid(h)) continue;
                     const us = f.measure(&pool, p, false);
                     group[threads - 1].consider(p, us);
@@ -176,6 +178,33 @@ fn race(io: Io, h: *const Host, fixture: Fixture, prompt: bool, packed_rows: ?u8
             try pool.start(h.cores[0..t.pick.workers]);
             defer pool.stop();
             b.consider(t.pick, f.measure(&pool, t.pick, true));
+        }
+    }
+    if (!prompt) best[1] = try tunePrefetch(io, h, f, best[1].pick);
+    return best;
+}
+
+// Refine just the striped decode finalist. Run in both orders to
+// balance clock drift while keeping the dot product and tiling fixed.
+fn tunePrefetch(io: Io, h: *const Host, f: Fixture, pick: Pick) !Trial {
+    var pool: Pool = .{ .io = io };
+    try pool.start(h.cores[0..pick.workers]);
+    defer pool.stop();
+    const count = q4.distances.len;
+    var times: [count]i64 = undefined;
+    var best: Trial = .{};
+    for (0..2 * count) |i| {
+        const j = @min(i, 2 * count - 1 - i);
+        var p = pick;
+        p.prefetch = q4.distances[j];
+        if (p.mode != .masked) p.mode = if (p.prefetch == 0) .stripe2 else .ahead;
+        const us = f.measure(&pool, p, true);
+        if (i < count) {
+            times[j] = us;
+        } else {
+            const avg = @divTrunc(times[j] + us, 2);
+            std.debug.print("  prefetch {d}  {d} us\n", .{ p.prefetch, avg });
+            best.consider(p, avg);
         }
     }
     return best;
@@ -325,11 +354,12 @@ pub fn main(init: std.process.Init) !void {
         \\pub const l3 = {d};
         \\pub const slab = {d};
         \\pub const stripes = {};
+        \\pub const prefetch = {d};
         \\pub const cutoff = {d};
         \\pub const prefill = {d};
         \\pub const reader = {d};
         \\pub const cores = [_]u16{{
-    , .{ key, h.page, h.ram, h.l1, h.l2, h.l3, slab, stripes, plan.cutoff, plan.batch, reader });
+    , .{ key, h.page, h.ram, h.l1, h.l2, h.l3, slab, stripes, plan.decode.prefetch, plan.cutoff, plan.batch, reader });
     for (h.cores[0..workers]) |id| try w.writer.print("{d},", .{id});
     try w.writer.writeAll("};\n");
     try w.writer.writeAll(
@@ -337,7 +367,7 @@ pub fn main(init: std.process.Init) !void {
         \\pub fn phase(n: usize) Phase { return if (n < cutoff) decode else prompt; }
         \\
     );
-    std.debug.print("MUSE15Q{d}  prefill {d}  switch at {d} tokens\n", .{ @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff });
+    std.debug.print("MUSE15Q{d}  prefill {d}  switch at {d} tokens  prefetch {d}\n", .{ @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff, plan.decode.prefetch });
     try plan.decode.emit(&w.writer, "decode");
     try plan.prompt.emit(&w.writer, "prompt");
     try cwd.writeFile(init.io, .{ .sub_path = args[1], .data = w.written() });
@@ -350,6 +380,14 @@ test "cached phases may differ but must use one weight layout" {
         .prompt = .{ .rows = 128, .bytes = q4.width, .workers = 4, .mode = .stripe4, .heads = 8, .transpose = 1 },
     };
     try std.testing.expect(p.valid(&h));
+    p.decode.mode = .ahead;
+    try std.testing.expect(!p.valid(&h));
+    p.decode.prefetch = 8;
+    try std.testing.expect(p.valid(&h));
+    p.decode.prefetch = 3;
+    try std.testing.expect(!p.valid(&h));
+    p.decode.prefetch = 0;
+    p.decode.mode = .stripe2;
     p.prompt.mode = .planar;
     try std.testing.expect(!p.valid(&h));
     p.decode.mode = .planar;

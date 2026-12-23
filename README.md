@@ -13,7 +13,8 @@ zig build
 ## Run
 
 The first run downloads the weights into `muze.bin` in the working
-directory (about 14.4 GB).
+directory (about 14.4 GB). To prepare the model ahead of time, run
+`muze download`. It reuses an existing compatible pack offline.
 
 ```sh
 ./zig-out/bin/muze hey
