@@ -17,7 +17,7 @@ const slab = tune.slab;
 const Slot = struct {
     free: Io.Event = .is_set,
     ready: Io.Event = .unset,
-    bytes: []u8,
+    bytes: []u8 = &.{},
     err: ?anyerror = null,
 };
 io: Io,
@@ -31,10 +31,12 @@ hot_head: bool = false,
 cold: usize = 1,
 outputs: usize = 0,
 mapped: usize = 0,
-automatic: ?std.mem.Allocator = null,
+low: usize = 0,
+automatic: ?struct { allocator: std.mem.Allocator, fixed: usize } = null,
+restore: usize = 0,
 passes: usize = 0,
 page_ins: usize = 0,
-slots: [2]Slot = undefined,
+slots: [2]Slot = @splat(.{}),
 reader: ?std.Thread = null,
 cancel: std.atomic.Value(bool) = .init(false),
 index: usize = 0,
@@ -49,9 +51,16 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, bud
         // avoids nonzero section offsets on Windows. Only touch hot ranges.
         const end = if (w.hot_head or w.cold == L.parts.len) try file.length(io) else L.parts[w.cold - 1].end();
         w.mapping = try map(Io.Threaded.global_single_threaded.io(), file, end);
-        if (w.mapping == null) w.split(0);
+        if (w.mapping == null) {
+            w.split(0);
+        } else {
+            // A near-fit scan already has a view covering the vocabulary.
+            // Prefix-only mappings can recover up to their original extent.
+            w.restore = @min(scan_bytes, end - begin);
+        }
     }
     if (w.cold < L.parts.len) try w.streaming(a);
+    w.low = w.mapped;
     return w;
 }
 
@@ -100,9 +109,11 @@ fn isMapped(w: *const Weights, id: usize) bool {
 }
 
 fn streaming(w: *Weights, a: std.mem.Allocator) !void {
-    for (&w.slots) |*s| s.* = .{ .bytes = try a.alignedAlloc(u8, .fromByteUnits(L.page), slab) };
+    if (w.slots[0].bytes.len == 0) {
+        for (&w.slots) |*s| s.* = .{ .bytes = try a.alignedAlloc(u8, .fromByteUnits(L.page), slab) };
+    }
     if (os == .macos) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 1));
-    if (os == .linux) {
+    if (os == .linux and w.direct == null) {
         // A separate description keeps unaligned embedding reads buffered.
         // Reopen the same inode even if an update replaced the pack.
         var path: [48]u8 = undefined;
@@ -112,48 +123,77 @@ fn streaming(w: *Weights, a: std.mem.Allocator) !void {
     }
 }
 
-// Sample only pages the last pass actually used. Even KV-only passes read
-// the query projection of every layer. mincore doesn't pull pages back in.
-fn missingBytes(w: *const Weights) usize {
+// A single missing query sample represents an entire ~238 MiB layer.
+// Before resizing, also sample the three large FFN matrices. A KV-only
+// pass skips the last FFN, so never count it as evicted.
+fn missingBytes(w: *const Weights, recovering: bool) ?usize {
     const page = std.heap.pageSize();
     const count = 32;
     // Darwin may report 4 KiB kernel pages for a 16 KiB userspace.
     var status: [if (os == .macos) 4 * count else count]u8 = undefined;
     var missing: usize = 0;
     var total: usize = 0;
-    for (0..L.layers) |l| {
-        const id = L.base(l) + 1;
-        if (id >= w.cold) break;
-        const off = std.mem.alignForward(usize, L.parts[id].start, page);
-        std.posix.mincore(@alignCast(w.mapping.?.memory.ptr + off), count * page, &status) catch return 0;
-        for (status[0..count]) |v| missing += 1 - (v & 1);
-        total += count;
+    for ([_]usize{ 1, 6, 7, 8 }) |part| {
+        if (part != 1 and missing == 0 and !recovering) break;
+        const layers: usize = if (part == 1) L.layers else L.layers - 1;
+        for (0..layers) |l| {
+            const id = L.base(l) + part;
+            if (id >= w.cold) break;
+            const s = L.parts[id];
+            const off = std.mem.alignForward(usize, s.start + (if (part == 1) 0 else s.len / 2), page);
+            std.posix.mincore(@alignCast(w.mapping.?.memory.ptr + off), count * page, &status) catch return null;
+            for (status[0..count]) |v| missing += 1 - (v & 1);
+            total += count;
+        }
     }
-    return if (total == 0) 0 else w.mapped * missing / total;
+    return if (total == 0) null else w.mapped * missing / total;
 }
 
-// Never infer a capacity shortfall from compulsory page-ins on a first
-// pass. Under pressure leave space for the reader, and only shrink between
-// passes, when no workers hold borrowed tiles.
+// Small losses need room for the evicted pages and the two read buffers.
+// Keep the larger cut for a scan that is repeatedly faulting in pages.
 fn adjusted(mapped: usize, missing: usize, repeated: usize) usize {
-    if (missing <= mapped / 64 and repeated <= mapped / 8) return mapped;
-    const layers = @min(mapped, head.start - begin);
-    return mapped -| @max(layers / 16, missing + 2 * slab);
+    const thrashing = repeated > mapped / 8;
+    if (!thrashing and missing <= mapped / 64) return mapped;
+    const cut = if (thrashing) @min(mapped, head.start - begin) / 16 else 0;
+    return mapped -| @max(cut, missing + 2 * slab);
 }
 
-fn adapt(w: *Weights, a: std.mem.Allocator) !void {
+fn adapt(w: *Weights) !void {
     if (os != .macos and os != .linux) return;
     if (w.cold <= 1) return;
+    const auto = w.automatic orelse return;
     const now = host.pageIns();
     const repeated = if (w.passes >= 2) (now -| w.page_ins) * std.heap.pageSize() else 0;
     w.page_ins = now;
     defer w.passes += 1;
     const mapped = w.mapped;
-    if (w.passes % 16 != 1 and repeated <= mapped / 8) return;
-    const budget = adjusted(mapped, w.missingBytes(), repeated);
-    if (budget == mapped) return;
-    if (w.cold == L.parts.len) try w.streaming(a);
-    w.split(budget);
+    const check = w.restore > mapped and w.passes % 16 == 4;
+    if (!check and w.passes % 16 != 1 and repeated <= mapped / 8) return;
+    const missing = w.missingBytes(check);
+    const budget = adjusted(mapped, missing orelse 0, repeated);
+    if (budget < mapped) {
+        if (w.cold == L.parts.len) try w.streaming(auto.allocator);
+        w.split(budget);
+        w.low = @min(w.low, w.mapped);
+        w.passes = 0;
+    } else if (check and missing == 0 and repeated <= mapped / 256) {
+        w.recover(host.memory(w.io), auto.fixed);
+    }
+}
+
+pub fn report(w: *const Weights, planned: usize, label: []const u8) void {
+    const gap = if (label.len == 0) "" else "  ";
+    if (w.low < planned) std.debug.print("{s}{s}auto reduced mapped weights from {d} to {d} MiB\n", .{ label, gap, planned >> 20, w.low >> 20 });
+    if (w.mapped > w.low) std.debug.print("{s}{s}auto restored mapped weights from {d} to {d} MiB\n", .{ label, gap, w.low >> 20, w.mapped >> 20 });
+}
+
+// Try once per session, between passes. Require normal memory pressure
+// and space for the whole target including KV, draft and both slabs.
+fn recover(w: *Weights, plan: host.Plan, fixed: usize) void {
+    if (w.restore <= w.mapped or @min(plan.file_limit, plan.budget) < w.restore + fixed + 2 * slab) return;
+    w.split(w.restore);
+    if (os == .macos and w.cold == L.parts.len) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
+    w.restore = 0;
     w.passes = 0;
 }
 
@@ -204,7 +244,7 @@ pub fn embed(w: *const Weights, id: u32, out: *[L.h]f32) !void {
 }
 
 pub fn start(w: *Weights, first: usize, logits: bool) !void {
-    if (first == 1) if (w.automatic) |a| try w.adapt(a);
+    if (first == 1) try w.adapt();
     const end: usize = if (!logits) L.base(L.layers - 1) + 5 else if (w.hot_head) L.last + 1 else L.parts.len;
     const start_id = @max(first, if (w.outputs == 0) w.cold else L.base(0) + 5);
     if (start_id >= end) return;
@@ -302,10 +342,44 @@ test "M3 page-ins shrink a thrashing scan but keep a stable partial mapping" {
     const full = 13_673_177_600;
     const partial = 12247 << 20;
     try std.testing.expectEqual(full, adjusted(full, 0, 0));
+    try std.testing.expectEqual(full, adjusted(full, full / 64, 0));
+    const lost = full / 32;
+    try std.testing.expectEqual(full - lost - 2 * slab, adjusted(full, lost, 0));
     try std.testing.expectEqual(partial, adjusted(partial, 0, 19129 * 16384 / 16));
     const reduced = adjusted(full, 0, 13_352_791 * 16384 / 16);
     try std.testing.expect(reduced < full and reduced >= partial);
     try std.testing.expect(adjusted(full, full / 3, 0) <= full * 2 / 3);
+}
+
+test "a near-fit scan can recover once without reallocating the reader" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "near", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, head.end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cold = scan_bytes - (787 << 20);
+    var w = try init(arena.allocator(), io, file, 128, cold, false);
+    defer w.deinit();
+    if (w.mapping == null) return error.SkipZigTest;
+    const before = w.mapped;
+    const fixed = 64 << 20;
+    const need = scan_bytes + fixed + 2 * slab;
+    var plan = host.Plan{ .available = need, .budget = need };
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(before, w.mapped);
+    plan.file_limit = need;
+    w.recover(plan, fixed + 1);
+    try std.testing.expectEqual(before, w.mapped);
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(scan_bytes, w.mapped);
+    try std.testing.expect(w.isMapped(L.last + 1) and w.outputs == 0);
+    try w.streaming(std.testing.failing_allocator);
+    w.split(cold);
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(before, w.mapped);
 }
 
 test "near capacity spreads the shortfall over standalone outputs" {

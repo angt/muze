@@ -139,7 +139,7 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
         var e: Engine = undefined;
         try e.init(alloc, io, file, head, if (case.kind == .pp) ids.len else 1, ids.len, ram, 0, false);
         defer e.deinit();
-        if (b.ram == null) e.weights.automatic = alloc;
+        if (b.ram == null) e.weights.automatic = .{ .allocator = alloc, .fixed = Engine.kvBytes(ids.len) };
         const planned = e.weights.mapped;
         const cold = e.weights.cold < L.parts.len;
         if (cold and b.ram == null and !b.csv) {
@@ -168,10 +168,10 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
         const faults = host.pageIns() -| ready;
         if (faults != 0) {
             const sustained = @as(f64, @floatFromInt(ids.len)) * 1000 / stats.ms;
-            std.debug.print("{s}  {d} page-ins during measured runs  {d:.2} tok/s sustained\n", .{ name, faults, sustained });
+            std.debug.print("{s}  {d} {s} during measured runs  {d:.2} tok/s sustained\n", .{ name, faults, if (mac) "page-ins" else "major faults", sustained });
         }
         const mapped = e.weights.mapped;
-        if (mapped < planned) std.debug.print("{s}  auto reduced mapped weights from {d} to {d} MiB\n", .{ name, planned >> 20, mapped >> 20 });
+        e.weights.report(planned, name);
         const streamed = e.weights.read_bytes / b.runs;
         if (b.csv) {
             const phase = tune.phase(e.x.len);

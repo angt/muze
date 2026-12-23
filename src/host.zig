@@ -7,8 +7,13 @@ const is_linux = builtin.os.tag == .linux;
 pub const max_workers = 128;
 pub const any: u16 = 65535;
 
-// Darwin's ru_majflt counts process page-ins, including mmap reads.
+// Process major faults. Darwin includes page-ins from mapped weights.
 pub fn pageIns() usize {
+    if (is_linux) {
+        var u: linux.rusage = undefined;
+        if (linux.getrusage(linux.rusage.SELF, &u) != 0) return 0;
+        return @intCast(@max(0, u.majflt));
+    }
     if (!mac) return 0;
     var u: std.c.rusage = undefined;
     if (std.c.getrusage(std.c.rusage.SELF, &u) != 0) return 0;

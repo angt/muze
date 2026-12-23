@@ -191,7 +191,7 @@ pub fn main(init: std.process.Init) !void {
     if (history) |h| @memcpy(h[0..ids.len], ids);
     try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, o.lookup), draft != null);
     defer e.deinit();
-    if (o.ram == null) e.weights.automatic = a;
+    if (o.ram == null) e.weights.automatic = .{ .allocator = a, .fixed = Engine.kvBytes(capacity) + extra };
     if (!o.greedy) e.sampler.seed = o.seed orelse blk: {
         var seed: u64 = undefined;
         io.random(std.mem.asBytes(&seed));
@@ -260,7 +260,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try Io.File.stdout().writeStreamingAll(io, "\n");
     if (o.verbose) {
-        if (e.weights.mapped < mapped) std.debug.print("auto reduced mapped weights to {d} MiB\n", .{e.weights.mapped >> 20});
+        e.weights.report(mapped, "");
         if (e.weights.read_bytes != 0) std.debug.print("streamed {d} MiB\n", .{e.weights.read_bytes >> 20});
         if (proposed != 0) std.debug.print("draft accepted {d}/{d}\n", .{ accepted, proposed });
         if (e.cache.spill != null) std.debug.print("KV read {d} bytes\n", .{e.cache.spill_read});
