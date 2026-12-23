@@ -3,8 +3,21 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const linux = std.os.linux;
 const mac = builtin.os.tag == .macos;
+const is_linux = builtin.os.tag == .linux;
 pub const max_workers = 128;
 pub const any: u16 = 65535;
+
+// Darwin's ru_majflt counts process page-ins, including mmap reads.
+pub fn pageIns() usize {
+    if (!mac) return 0;
+    var u: std.c.rusage = undefined;
+    if (std.c.getrusage(std.c.rusage.SELF, &u) != 0) return 0;
+    return @intCast(@max(0, u.majflt));
+}
+
+fn totalRam() usize {
+    return std.process.totalSystemMemory() catch 0;
+}
 
 fn sys(name: [*:0]const u8) usize {
     var value: u64 = 0;
@@ -121,12 +134,30 @@ test "Darwin can map the full M3 scan without raising the KV budget" {
 pub fn memory(io: Io) Plan {
     // Darwin exports the dispatch flag NOTE_MEMORYSTATUS_PRESSURE_NORMAL (1).
     // Missing sysctls return zero and retain the conservative plan.
-    if (mac) return macPlan(VM.readHost(), sys("hw.memsize"), std.heap.pageSize(), sys("kern.memorystatus_vm_pressure_level") == 1);
+    if (mac) return macPlan(VM.readHost(), totalRam(), std.heap.pageSize(), sys("kern.memorystatus_vm_pressure_level") == 1);
+    if (!is_linux) {
+        const total = totalRam();
+        const budget = total * 2 / 3;
+        return .{ .available = total, .budget = budget };
+    }
     const free = mem(io, "MemAvailable:");
     var buf: [64]u8 = undefined;
     const limit = number(read(io, "/sys/fs/cgroup/memory.max", &buf));
-    const avail = if (limit != 0) @min(free, limit -| number(read(io, "/sys/fs/cgroup/memory.current", &buf))) else free;
-    return .{ .available = avail, .budget = avail -| @max(512 << 20, avail / 5) };
+    var avail = free;
+    if (limit != 0) {
+        // The cgroup charge includes clean, reclaimable weight pages.
+        const used = number(read(io, "/sys/fs/cgroup/memory.current", &buf));
+        var stats: [4096]u8 = undefined;
+        const s = read(io, "/sys/fs/cgroup/memory.stat", &stats);
+        const key = "inactive_file ";
+        const cache = if (std.mem.find(u8, s, key)) |i| number(s[i + key.len ..]) else 0;
+        avail = @min(free, limit -| (used -| cache));
+    }
+    return .{
+        .available = avail,
+        .budget = avail -| @max(512 << 20, avail / 5),
+        .file_limit = avail -| @max(512 << 20, avail / 16),
+    };
 }
 
 fn cpuValue(io: Io, id: usize, comptime path: []const u8) usize {
@@ -153,20 +184,19 @@ pub const Host = struct {
     model: u64 = 0,
 
     pub fn probe(io: Io) Host {
-        var h: Host = .{ .page = std.heap.pageSize() };
+        var h: Host = .{ .page = std.heap.pageSize(), .ram = totalRam() };
         if (mac) {
-            h.ram = sys("hw.memsize");
             h.performance = @min(max_workers, sys("hw.perflevel0.physicalcpu"));
             h.efficiency = sys("hw.perflevel1.physicalcpu");
             h.l1 = @max(sys("hw.l1dcachesize"), sys("hw.perflevel0.l1dcachesize"));
             h.l2 = @max(sys("hw.l2cachesize"), sys("hw.perflevel0.l2cachesize"));
             h.l3 = sys("hw.l3cachesize");
             h.model = sys("hw.cpufamily");
-        } else {
+        } else if (is_linux) {
             var buf: [8192]u8 = undefined;
             const cpuinfo = read(io, "/proc/cpuinfo", &buf);
             if (std.mem.find(u8, cpuinfo, "model name")) |i| h.model = std.hash.Wyhash.hash(0, std.mem.sliceTo(cpuinfo[i..], '\n'));
-            h.ram = mem(io, "MemTotal:");
+            if (h.ram == 0) h.ram = mem(io, "MemTotal:");
             const limit = number(read(io, "/sys/fs/cgroup/memory.max", buf[0..64]));
             if (limit != 0) h.ram = @min(limit, h.ram);
             var allowed: linux.cpu_set_t = undefined;
@@ -229,7 +259,7 @@ pub const Host = struct {
 pub fn place(core: u16, reader: bool) void {
     if (mac) {
         _ = std.c.pthread_set_qos_class_self_np(if (reader) .UTILITY else .USER_INITIATED, 0);
-    } else if (core != any) {
+    } else if (is_linux and core != any) {
         var mask: linux.cpu_set_t = @splat(0);
         mask[core / 64] = @as(usize, 1) << @intCast(core % 64);
         linux.sched_setaffinity(0, &mask) catch {};

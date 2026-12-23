@@ -227,7 +227,11 @@ pub fn init(a: std.mem.Allocator, io: Io, cap: usize, budget: usize) !Cache {
         io.random(std.mem.asBytes(&random));
         var buf: [48]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, ".muze-kv-{x}", .{random});
-        const f = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+        const f = try Io.Dir.cwd().createFile(io, path, .{
+            .read = true,
+            .exclusive = true,
+            .permissions = if (@hasDecl(Io.File.Permissions, "fromMode")) .fromMode(0o600) else .default_file,
+        });
         errdefer f.close(io);
         try Io.Dir.cwd().deleteFile(io, path);
         cache.spill = f;

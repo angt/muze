@@ -12,9 +12,7 @@ const hub = @import("hub.zig");
 const Str = []const u8;
 
 comptime {
-    const b = @import("builtin");
-    if (b.cpu.arch != .aarch64 and b.cpu.arch != .x86_64) @compileError("requires AArch64 or x86-64");
-    if (b.os.tag != .linux and b.os.tag != .macos) @compileError("requires Linux or macOS");
+    if (@bitSizeOf(usize) != 64) @compileError("muze requires a 64-bit target");
 }
 
 const usage =
@@ -190,6 +188,7 @@ pub fn main(init: std.process.Init) !void {
     if (history) |h| @memcpy(h[0..ids.len], ids);
     try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, o.lookup), draft != null);
     defer e.deinit();
+    if (o.ram == null) e.weights.automatic = a;
     if (!o.greedy) e.sampler.seed = o.seed orelse blk: {
         var seed: u64 = undefined;
         io.random(std.mem.asBytes(&seed));
@@ -197,8 +196,8 @@ pub fn main(init: std.process.Init) !void {
     };
     if (o.logits != null) e.dump = try std.heap.page_allocator.alloc(f32, L.vocab);
     defer if (e.dump) |buffer| std.heap.page_allocator.free(buffer);
+    const mapped = e.weights.mapped;
     if (o.verbose) {
-        const mapped = e.weights.mappedBytes();
         if (head.stripes() != L.striped) std.debug.print("use --repack to switch to the tuned {s} layout\n", .{&L.pack_magic});
         std.debug.print("{s}  {d}/{d} workers (decode/prefill)  {d} B x {d} rows (decode)  {s} pack  {d} MiB mapped  {d} MiB buffers\n", .{ &head.revision, tune.decode.workers, tune.prompt.workers, tune.decode.bytes, L.rows, &head.magic, mapped >> 20, if (e.weights.cold < L.parts.len) @as(usize, tune.slab * 2) >> 20 else 0 });
         std.debug.print("prompt {d} tokens\n", .{ids.len});
@@ -214,6 +213,9 @@ pub fn main(init: std.process.Init) !void {
         const out = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         defer out.close(io);
         const scores = e.dump.?;
+        if (@import("builtin").cpu.arch.endian() == .big) {
+            for (std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(scores))) |*v| v.* = @byteSwap(v.*);
+        }
         try out.writeStreamingAll(io, std.mem.sliceAsBytes(scores));
         std.heap.page_allocator.free(scores);
         e.dump = null;
@@ -255,6 +257,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try Io.File.stdout().writeStreamingAll(io, "\n");
     if (o.verbose) {
+        if (e.weights.mapped < mapped) std.debug.print("auto reduced mapped weights to {d} MiB\n", .{e.weights.mapped >> 20});
         if (e.weights.read_bytes != 0) std.debug.print("streamed {d} MiB\n", .{e.weights.read_bytes >> 20});
         if (proposed != 0) std.debug.print("draft accepted {d}/{d}\n", .{ accepted, proposed });
         if (e.cache.spill != null) std.debug.print("KV read {d} bytes\n", .{e.cache.spill_read});

@@ -21,12 +21,20 @@ directory (about 14.4 GB).
 
 `muze --help` lists all options.
 
+On macOS and Linux, Muze checks whether mapped weights stay in RAM and
+streams more of them if pages are evicted. Use `--ram MiB` to fix the
+budget or `--ram 0` to stream all weights.
+
 ## Benchmark
 
 ```sh
 ./zig-out/bin/muze bench
 ./zig-out/bin/muze bench pp512 tg128 --runs 5
 ```
+
+Mapped MiB counts the weights accessed through the mapping per pass.
+Stream MiB counts explicit reads per run. macOS also reports page-ins
+and sustained throughput when the measured runs fault in pages.
 
 ## Test
 

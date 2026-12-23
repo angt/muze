@@ -52,7 +52,8 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
     weights.stripes = head.stripes();
     errdefer weights.deinit();
     // Allocate just the workspace needed by this prompt and verifier.
-    const batch = promptBatch(weights.cold, draft);
+    const ram_bytes = if (tune.ram != 0) tune.ram else std.process.totalSystemMemory() catch 0;
+    const batch = promptBatch(weights.layerBytes(), draft, ram_bytes);
     const n = @min(capacity, @max(verify, @min(prompt, batch)));
     e.* = .{
         .weights = weights,
@@ -206,11 +207,23 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     e.pool.use(tune.phase(n).workers);
     try e.weights.start(1, outputs != 0);
     defer e.weights.stop();
-    for (ids, 0..) |id, b| {
-        try e.weights.embed(id, &e.x[b]);
-        Cache.norm(&e.x[b], null, 1e-5, 1);
-        e.rope[b] = Cache.Rope.init(e.pos + b);
-    }
+    // Independent prompt lookups can fault on different embedding pages.
+    // Validate before dispatch so workers need no error channel.
+    const Input = struct {
+        engine: *Engine,
+        ids: []const u32,
+
+        fn prepare(input: @This(), b: usize) void {
+            const engine = input.engine;
+            if (engine.weights.mapping != null) engine.weights.mappedEmbed(input.ids[b], &engine.x[b]);
+            Cache.norm(&engine.x[b], null, 1e-5, 1);
+            engine.rope[b] = Cache.Rope.init(engine.pos + b);
+        }
+    };
+    if (e.weights.mapping != null) {
+        for (ids) |id| if (id >= L.vocab) return error.InvalidToken;
+    } else for (ids, 0..) |id, b| try e.weights.embed(id, &e.x[b]);
+    Pool.tokens(&e.pool, n, Input{ .engine = e, .ids = ids }, Input.prepare);
     for (0..L.layers) |l| {
         const id = L.base(l);
         try e.readNorms(id);
@@ -278,24 +291,23 @@ pub fn row(e: *const Engine, b: usize) []const Sampler.Entry {
     return top.items[0..top.len];
 }
 
-// Amortize cold reads across a longer prompt. Limit the activation
-// workspace to 1/64 of host RAM and 1/8 of the weights saved per pass,
-// keeping the original 128-token floor on small machines and short tails.
-fn promptBatch(cold: usize, draft: bool) usize {
-    if (cold >= L.last) return tune.prefill;
-    const tail = L.parts[L.last].start - L.parts[cold].start;
+// A virtual mapping can exceed physical RAM. Reuse each weight page
+// across a longer prompt in that case, just as for explicitly read slabs.
+const pass = L.parts[L.last - 1].end() - L.parts[1].start;
+fn promptBatch(mapped: usize, draft: bool, ram: usize) usize {
+    const missing = pass -| if (ram != 0) @min(mapped, ram) else mapped;
+    if (missing == 0) return tune.prefill;
     const bytes = 2 * (@sizeOf(State) + @sizeOf(Cache.Query) + @sizeOf(Cache.KV) + @sizeOf(Ffn)) +
         @sizeOf(Cache.Rope) + @sizeOf(q4.Input) + (if (draft) @as(usize, @sizeOf(Feature)) else 0);
-    const n = @min(tune.ram / 64, tail / 8) / bytes;
+    const n = @min(ram / 64, missing / 8) / bytes;
     return std.math.floorPowerOfTwo(usize, std.math.clamp(n, 128, L.max_prefill));
 }
 
 test "long cold prompts amortize reads while mapped prompts use the tuned batch" {
-    try std.testing.expectEqual(tune.prefill, promptBatch(L.last, false));
-    try std.testing.expectEqual(tune.prefill, promptBatch(L.parts.len, false));
-    try std.testing.expectEqual(128, promptBatch(L.last - 1, false));
-    const full = promptBatch(1, false);
-    try std.testing.expect(full >= 128 and full <= L.max_prefill and std.math.isPowerOfTwo(full));
-    try std.testing.expect(promptBatch(1, true) <= full);
-    if (tune.ram >= 9 << 30) try std.testing.expectEqual(512, full);
+    try std.testing.expectEqual(tune.prefill, promptBatch(pass, false, 24 << 30));
+    try std.testing.expectEqual(tune.prefill, promptBatch(Weights.scan_bytes, false, 24 << 30));
+    try std.testing.expectEqual(128, promptBatch(pass - (64 << 20), false, 24 << 30));
+    try std.testing.expectEqual(512, promptBatch(0, false, 10 << 30));
+    try std.testing.expectEqual(512, promptBatch(Weights.scan_bytes, false, 10 << 30));
+    try std.testing.expectEqual(128, promptBatch(0, true, 1 << 30));
 }

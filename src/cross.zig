@@ -1,0 +1,17 @@
+// A cross build cannot benchmark the destination or pin its threads.
+const std = @import("std");
+pub const page = std.heap.page_size_min;
+pub const ram = 0;
+pub const slab = 4 << 20;
+pub const stripes = true;
+pub const cutoff = 2;
+pub const prefill = 64;
+pub const reader = 65535;
+pub const cores: [4]u16 = @splat(reader);
+
+pub const Phase = struct { workers: usize = cores.len, rows: usize = 64, bytes: usize = 16, mode: []const u8, heads: usize = 4, transpose: bool = false };
+pub const decode: Phase = .{ .mode = "stripe2" };
+pub const prompt: Phase = .{ .mode = "stripe4" };
+pub fn phase(n: usize) Phase {
+    return if (n < cutoff) decode else prompt;
+}

@@ -11,6 +11,7 @@ const q4 = @import("q4.zig");
 const Weights = @This();
 const begin = L.parts[1].start;
 const head = L.parts[L.last + 1];
+const output = L.parts[L.base(0) + 5];
 pub const scan_bytes = head.end() - begin;
 const slab = tune.slab;
 const Slot = struct {
@@ -25,8 +26,14 @@ direct: ?i32 = null,
 packed_rows: usize,
 stripes: bool = false,
 mapping: ?Io.File.MemoryMap = null,
-vocab: ?Io.File.MemoryMap = null,
+draft: bool = false,
+hot_head: bool = false,
 cold: usize = 1,
+outputs: usize = 0,
+mapped: usize = 0,
+automatic: ?std.mem.Allocator = null,
+passes: usize = 0,
+page_ins: usize = 0,
 slots: [2]Slot = undefined,
 reader: ?std.Thread = null,
 cancel: std.atomic.Value(bool) = .init(false),
@@ -34,39 +41,137 @@ index: usize = 0,
 read_bytes: usize = 0,
 
 pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, budget: usize, draft: bool) !Weights {
-    var w: Weights = .{ .io = io, .file = file, .packed_rows = packed_rows };
+    var w: Weights = .{ .io = io, .file = file, .packed_rows = packed_rows, .draft = draft };
     errdefer w.deinit();
-    const hot = draft and budget >= head.len and budget < scan_bytes;
-    const prefix = if (hot) budget - head.len else budget;
-    while (w.cold < L.parts.len and L.parts[w.cold].end() - begin <= prefix) w.cold += 1;
-    if (w.cold < L.parts.len) {
-        for (&w.slots) |*s| s.* = .{ .bytes = try a.alignedAlloc(u8, .fromByteUnits(L.page), slab) };
-        if (os == .macos) _ = std.c.fcntl(file.handle, std.c.F.NOCACHE, @as(c_int, 1));
-        if (os == .linux) {
-            // A separate description keeps unaligned embedding reads buffered.
-            // Reopen the same inode even if an update replaced the pack.
-            var path: [48]u8 = undefined;
-            const name = std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{file.handle}, 0) catch unreachable;
-            const fd = linux.open(name, .{ .DIRECT = true, .CLOEXEC = true }, 0);
-            if (linux.errno(fd) == .SUCCESS) w.direct = @intCast(fd);
-        }
+    w.split(budget);
+    if (w.cold > 1 or w.hot_head) {
+        // One view from byte zero also covers sparse embedding lookups and
+        // avoids nonzero section offsets on Windows. Only touch hot ranges.
+        const end = if (w.hot_head or w.cold == L.parts.len) try file.length(io) else L.parts[w.cold - 1].end();
+        w.mapping = try map(Io.Threaded.global_single_threaded.io(), file, end);
+        if (w.mapping == null) w.split(0);
     }
-    if (hot) w.vocab = try map(io, file, head.start, head.len);
-    if (w.cold > 1) w.mapping = try map(io, file, begin, L.parts[w.cold - 1].end() - begin);
+    if (w.cold < L.parts.len) try w.streaming(a);
     return w;
 }
 
-fn map(io: Io, file: Io.File, start_at: usize, len: usize) !Io.File.MemoryMap {
-    return Io.File.MemoryMap.create(io, file, .{
-        .offset = start_at,
-        .len = len,
-        .protection = .{ .read = true, .write = false },
-        .populate = true,
-    });
+fn split(w: *Weights, budget: usize) void {
+    // Near capacity, streaming only the vocabulary leaves the disk idle
+    // until the very end. Spread reads over standalone attention outputs.
+    // Q/K/V/gate and both SwiGLU projections keep their fused hot paths.
+    const gap = scan_bytes -| budget;
+    w.outputs = if (gap <= head.len + L.layers * output.len)
+        @min(L.layers, std.math.divCeil(usize, gap, output.len) catch unreachable)
+    else
+        0;
+    w.hot_head = (w.draft or w.outputs != 0) and budget >= head.len and gap != 0;
+    w.mapped = if (w.hot_head) head.len else 0;
+    w.cold = 1;
+    var pos: usize = begin;
+    while (w.cold < L.parts.len) : (w.cold += 1) {
+        const s = L.parts[w.cold];
+        if (w.hot_head and s.kind == .head) break;
+        const bytes = s.end() - pos - if (w.streamOutput(w.cold)) s.len else 0;
+        if (bytes > budget - w.mapped) break;
+        w.mapped += bytes;
+        pos = s.end();
+    }
+    // A feed-forward matrix is almost five times larger than an output.
+    // Use the space left at that boundary to keep more outputs in RAM.
+    if (w.outputs == L.layers and budget - w.mapped >= output.len) {
+        w.outputs -= (budget - w.mapped) / output.len;
+        for (0..L.layers) |l| {
+            const id = L.base(l) + 5;
+            if (id >= w.cold) break;
+            if (!w.streamOutput(id)) w.mapped += output.len;
+        }
+    }
 }
 
-pub fn mappedBytes(w: *const Weights) usize {
-    return (if (w.mapping) |m| m.memory.len else 0) + (if (w.vocab) |m| m.memory.len else 0);
+fn streamOutput(w: *const Weights, id: usize) bool {
+    if (w.outputs == 0 or L.parts[id].kind != .output) return false;
+    const layer = (id - 1) / 9;
+    return layer * w.outputs % L.layers < w.outputs;
+}
+
+fn isMapped(w: *const Weights, id: usize) bool {
+    if (id == L.last + 1 and w.hot_head) return true;
+    return id < w.cold and !w.streamOutput(id);
+}
+
+fn streaming(w: *Weights, a: std.mem.Allocator) !void {
+    for (&w.slots) |*s| s.* = .{ .bytes = try a.alignedAlloc(u8, .fromByteUnits(L.page), slab) };
+    if (os == .macos) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+    if (os == .linux) {
+        // A separate description keeps unaligned embedding reads buffered.
+        // Reopen the same inode even if an update replaced the pack.
+        var path: [48]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{w.file.handle}, 0) catch unreachable;
+        const fd = linux.open(name, .{ .DIRECT = true, .CLOEXEC = true }, 0);
+        if (linux.errno(fd) == .SUCCESS) w.direct = @intCast(fd);
+    }
+}
+
+// Sample only pages the last pass actually used. Even KV-only passes read
+// the query projection of every layer. mincore doesn't pull pages back in.
+fn missingBytes(w: *const Weights) usize {
+    const page = std.heap.pageSize();
+    const count = 32;
+    // Darwin may report 4 KiB kernel pages for a 16 KiB userspace.
+    var status: [if (os == .macos) 4 * count else count]u8 = undefined;
+    var missing: usize = 0;
+    var total: usize = 0;
+    for (0..L.layers) |l| {
+        const id = L.base(l) + 1;
+        if (id >= w.cold) break;
+        const off = std.mem.alignForward(usize, L.parts[id].start, page);
+        std.posix.mincore(@alignCast(w.mapping.?.memory.ptr + off), count * page, &status) catch return 0;
+        for (status[0..count]) |v| missing += 1 - (v & 1);
+        total += count;
+    }
+    return if (total == 0) 0 else w.mapped * missing / total;
+}
+
+// Never infer a capacity shortfall from compulsory page-ins on a first
+// pass. Under pressure leave space for the reader, and only shrink between
+// passes, when no workers hold borrowed tiles.
+fn adjusted(mapped: usize, missing: usize, repeated: usize) usize {
+    if (missing <= mapped / 64 and repeated <= mapped / 8) return mapped;
+    const layers = @min(mapped, head.start - begin);
+    return mapped -| @max(layers / 16, missing + 2 * slab);
+}
+
+fn adapt(w: *Weights, a: std.mem.Allocator) !void {
+    if (os != .macos and os != .linux) return;
+    if (w.cold <= 1) return;
+    const now = host.pageIns();
+    const repeated = if (w.passes >= 2) (now -| w.page_ins) * std.heap.pageSize() else 0;
+    w.page_ins = now;
+    defer w.passes += 1;
+    const mapped = w.mapped;
+    if (w.passes % 16 != 1 and repeated <= mapped / 8) return;
+    const budget = adjusted(mapped, w.missingBytes(), repeated);
+    if (budget == mapped) return;
+    if (w.cold == L.parts.len) try w.streaming(a);
+    w.split(budget);
+    w.passes = 0;
+}
+
+// The single-threaded Io has a failing allocator. If native mapping is
+// unavailable, never let MemoryMap silently read a 14 GB file into a buffer.
+fn map(io: Io, file: Io.File, len: usize) !?Io.File.MemoryMap {
+    return Io.File.MemoryMap.create(io, file, .{
+        .len = len,
+        .protection = .{ .read = true, .write = false },
+        .populate = false,
+    }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
+}
+
+pub fn layerBytes(w: *const Weights) usize {
+    return if (w.hot_head) w.mapped - head.len else w.mapped;
 }
 
 pub fn deinit(w: *Weights) void {
@@ -75,12 +180,18 @@ pub fn deinit(w: *Weights) void {
         _ = linux.close(fd);
     };
     if (os == .macos and w.cold < L.parts.len) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
-    if (w.mapping) |*mm| mm.destroy(w.io);
-    if (w.vocab) |*mm| mm.destroy(w.io);
+    if (w.mapping) |*mm| mm.destroy(Io.Threaded.global_single_threaded.io());
 }
 
-pub fn embed(w: *Weights, id: u32, out: *[L.h]f32) !void {
+pub fn mappedEmbed(w: *const Weights, id: u32, out: *[L.h]f32) void {
+    const rows = L.tileRows(L.vocab, w.packed_rows);
+    const panel = q4.Panel(L.h).view(w.mapping.?.memory[L.page..], rows, id, id + 1);
+    for (&panel.codes[0], panel.params[0], 0..) |*code, p, g| q4.unpack(out[g * 256 ..][0..256], code, p);
+}
+
+pub fn embed(w: *const Weights, id: u32, out: *[L.h]f32) !void {
     if (id >= L.vocab) return error.InvalidToken;
+    if (w.mapping != null) return w.mappedEmbed(id, out);
     const groups = L.h / 256;
     const rows = L.tileRows(L.vocab, w.packed_rows);
     const tile = L.parts[0].start + (id / rows) * rows * groups * 132;
@@ -93,12 +204,14 @@ pub fn embed(w: *Weights, id: u32, out: *[L.h]f32) !void {
 }
 
 pub fn start(w: *Weights, first: usize, logits: bool) !void {
-    const end: usize = if (!logits) L.base(L.layers - 1) + 5 else if (w.vocab != null) L.last + 1 else L.parts.len;
-    if (@max(w.cold, first) >= end) return;
+    if (first == 1) if (w.automatic) |a| try w.adapt(a);
+    const end: usize = if (!logits) L.base(L.layers - 1) + 5 else if (w.hot_head) L.last + 1 else L.parts.len;
+    const start_id = @max(first, if (w.outputs == 0) w.cold else L.base(0) + 5);
+    if (start_id >= end) return;
     w.index = 0;
     w.cancel.store(false, .release);
     for (&w.slots) |*s| s.* = .{ .bytes = s.bytes };
-    w.reader = try std.Thread.spawn(.{}, produce, .{ w, @max(first, w.cold), end });
+    w.reader = std.Thread.spawn(.{}, produce, .{ w, start_id, end }) catch null;
 }
 
 pub fn stop(w: *Weights) void {
@@ -120,7 +233,8 @@ fn chunk(w: *const Weights, s: L.Section) usize {
 fn produce(w: *Weights, first: usize, end: usize) void {
     host.place(tune.reader, true);
     var i: usize = 0;
-    for (L.parts[first..end]) |s| {
+    for (L.parts[first..end], first..) |s, id| {
+        if (w.isMapped(id)) continue;
         var pos = s.start;
         const step = w.chunk(s);
         while (pos < s.end()) {
@@ -155,21 +269,136 @@ fn produce(w: *Weights, first: usize, end: usize) void {
 // same fixed schedule as produce(), including the short last tile group.
 pub fn take(w: *Weights, id: usize, offset: usize) ![]const u8 {
     const s = L.parts[id];
-    if (id == L.last + 1) if (w.vocab) |m| return m.memory[offset..head.len];
-    if (id < w.cold) return w.mapping.?.memory[s.start - begin + offset .. s.end() - begin];
+    if (w.isMapped(id)) return w.mapping.?.memory[s.start + offset .. s.end()];
     const slot = &w.slots[w.index % 2];
-    slot.ready.waitUncancelable(w.io);
-    slot.ready.reset();
-    if (slot.err) |err| return err;
     const n = @min(s.len - offset, w.chunk(s));
+    if (w.reader != null) {
+        slot.ready.waitUncancelable(w.io);
+        slot.ready.reset();
+        if (slot.err) |err| return err;
+    } else try L.readAt(w.io, w.file, s.start + offset, slot.bytes[0..n]);
     w.read_bytes += n;
     return slot.bytes[0..n];
 }
 
 pub fn release(w: *Weights, id: usize) void {
-    if (id < w.cold or (id == L.last + 1 and w.vocab != null)) return;
+    if (w.reader == null or w.isMapped(id)) return;
     w.slots[w.index % 2].free.set(w.io);
     w.index += 1;
+}
+
+test "unavailable native mapping does not copy the file" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "small", .{ .read = true });
+    defer file.close(io);
+    var native: Io.Threaded = .init_single_threaded;
+    native.disable_memory_mapping = true;
+    try std.testing.expect(try map(native.io(), file, scan_bytes) == null);
+}
+
+test "M3 page-ins shrink a thrashing scan but keep a stable partial mapping" {
+    const full = 13_673_177_600;
+    const partial = 12247 << 20;
+    try std.testing.expectEqual(full, adjusted(full, 0, 0));
+    try std.testing.expectEqual(partial, adjusted(partial, 0, 19129 * 16384 / 16));
+    const reduced = adjusted(full, 0, 13_352_791 * 16384 / 16);
+    try std.testing.expect(reduced < full and reduced >= partial);
+    try std.testing.expect(adjusted(full, full / 3, 0) <= full * 2 / 3);
+}
+
+test "near capacity spreads the shortfall over standalone outputs" {
+    var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128 };
+    for (0..L.layers + 1) |n| {
+        const budget = scan_bytes - n * output.len;
+        w.split(budget);
+        const padding = if (n == 0) 0 else head.start - L.parts[L.last].end();
+        try std.testing.expectEqual(budget - padding, w.mapped);
+        var count: usize = 0;
+        for (1..L.parts.len) |id| {
+            if (w.isMapped(id)) continue;
+            try std.testing.expectEqual(L.Kind.output, L.parts[id].kind);
+            count += 1;
+        }
+        try std.testing.expectEqual(n, count);
+    }
+    for ([_]usize{ 0, 6400 << 20, 12306 << 20, scan_bytes - 1, scan_bytes + 1 }) |budget| {
+        w.split(budget);
+        try std.testing.expect(w.mapped <= budget);
+        if (budget == 12306 << 20) try std.testing.expect(budget - w.mapped < output.len);
+        var streamed: usize = 0;
+        for (1..L.parts.len) |id| {
+            if (!w.isMapped(id)) streamed += L.parts[id].len;
+        }
+        try std.testing.expect(streamed + w.mapped <= scan_bytes);
+        try std.testing.expect(scan_bytes - streamed - w.mapped < L.parts.len * L.page);
+    }
+}
+
+test "interleaved reads follow the same order as the layer loop" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "sparse", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, head.end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = try init(arena.allocator(), io, file, 128, scan_bytes - 3 * output.len, false);
+    defer w.deinit();
+    if (w.mapping == null) return error.SkipZigTest;
+    for (0..L.layers) |l| try file.writePositionalAll(io, &.{@intCast(l)}, L.parts[L.base(l) + 5].start);
+    try w.start(1, true);
+    defer w.stop();
+    for (0..L.layers) |l| {
+        const id = L.base(l) + 5;
+        var off: usize = 0;
+        while (off < output.len) {
+            const bytes = try w.take(id, off);
+            if (off == 0) try std.testing.expectEqual(l, bytes[0]);
+            off += bytes.len;
+            w.release(id);
+        }
+    }
+    try std.testing.expectEqual(3 * output.len, w.read_bytes);
+}
+
+test "one map covers embeddings and the draft head while cold layers stream" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "sparse", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, head.end());
+    try file.writePositionalAll(io, "head", head.start);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mapped = try init(a, io, file, 128, head.len, true);
+    defer mapped.deinit();
+    if (mapped.mapping == null) return error.SkipZigTest;
+    try std.testing.expectEqual(1, mapped.cold);
+    try std.testing.expectEqual(head.len, mapped.mapped);
+    try std.testing.expectEqualStrings("head", (try mapped.take(L.last + 1, 0))[0..4]);
+    var stream = try init(a, io, file, 128, 0, false);
+    defer stream.deinit();
+    var x: [L.h]f32 = undefined;
+    var y: [L.h]f32 = undefined;
+    const groups = L.h / 256;
+    const rows = L.tileRows(L.vocab, 128);
+    const params: [groups]q4.Param = @splat(.{ .scale = 0.5, .offset = -1 });
+    for ([_]u32{ 0, 63, 64, L.vocab - 1 }) |id| {
+        const tile = L.page + id / rows * rows * groups * 132;
+        const row = id % rows;
+        try file.writePositionalAll(io, &.{0x59}, tile + row * groups * 128);
+        try file.writePositionalAll(io, std.mem.asBytes(&params), tile + rows * groups * 128 + row * groups * 4);
+        try mapped.embed(id, &x);
+        try stream.embed(id, &y);
+        try std.testing.expectEqualSlices(f32, &x, &y);
+        try std.testing.expectEqual(4, x[0]);
+    }
+    try std.testing.expectError(error.InvalidToken, mapped.embed(L.vocab, &x));
 }
 
 test "mapped and streamed tiles agree, early stop joins, truncation propagates" {

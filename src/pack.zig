@@ -170,6 +170,16 @@ fn advance(p: *Pack) !void {
         .body => {
             const f = p.left[0];
             const s = L.parts[f.id];
+            // The local pack is native-endian. Safetensors metadata is LE.
+            if (@import("builtin").cpu.arch.endian() == .big and f.kind != .codes) {
+                const bytes = switch (f.kind) {
+                    .norm => p.input[0..f.len()],
+                    .scale => std.mem.sliceAsBytes(p.meta[f.id].scale),
+                    .offset => std.mem.sliceAsBytes(p.meta[f.id].offset),
+                    .codes => unreachable,
+                };
+                for (std.mem.bytesAsSlice(u16, bytes)) |*v| v.* = @byteSwap(v.*);
+            }
             switch (f.kind) {
                 .norm => try p.file.writePositionalAll(p.io, p.input[0..f.len()], s.start + f.norm * L.h * 2),
                 .scale, .offset => {},
@@ -400,8 +410,13 @@ test "fragmented Xet writes preserve all codes and FP16 pairs of a K projection"
         z.* = -@as(f16, @floatFromInt(i % 43)) / 5;
         s.* = @as(f16, @floatFromInt(i % 29 + 1)) / 37;
     }
-    try w.writeAll(std.mem.sliceAsBytes(offsets));
-    try w.writeAll(std.mem.sliceAsBytes(scales));
+    for ([_][]f16{ offsets, scales }) |values| {
+        const le = try a.dupe(f16, values);
+        if (@import("builtin").cpu.arch.endian() == .big) {
+            for (std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(le))) |*v| v.* = @byteSwap(v.*);
+        }
+        try w.writeAll(std.mem.sliceAsBytes(le));
+    }
     const src = try a.alloc(q4.Code, count);
     for (std.mem.sliceAsBytes(src), 0..) |*v, i| v.* = @truncate(i * 83 + i / 37);
     var it = std.mem.window(u8, std.mem.sliceAsBytes(src), 7919, 7919);

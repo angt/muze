@@ -111,15 +111,6 @@ const Stats = struct {
     }
 };
 
-// Darwin's ru_majflt counts process page-ins, including mmap reads that
-// never go through the streaming reader.
-fn pageIns() usize {
-    if (!mac) return 0;
-    var u: std.c.rusage = undefined;
-    if (std.c.getrusage(std.c.rusage.SELF, &u) != 0) return 0;
-    return @intCast(@max(0, u.majflt));
-}
-
 pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header) !void {
     const plan = if (!mac and b.ram == null) host.memory(io) else null;
     const logits = try a.create([L.vocab]f32);
@@ -148,35 +139,40 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
         var e: Engine = undefined;
         try e.init(alloc, io, file, head, if (case.kind == .pp) ids.len else 1, ids.len, ram, 0, false);
         defer e.deinit();
+        if (b.ram == null) e.weights.automatic = alloc;
+        const planned = e.weights.mapped;
         const cold = e.weights.cold < L.parts.len;
         if (cold and b.ram == null and !b.csv) {
             const need = std.mem.alignForward(usize, Weights.scan_bytes + Engine.kvBytes(ids.len), 1 << 20);
             std.debug.print("{s}  streaming weights  auto budget {d} MiB  full mapping needs {d} MiB\n", .{ name, ram >> 20, need >> 20 });
         }
         const warm = if (case.kind == .pp) ids else ids[0..1];
-        const initial = pageIns();
+        const initial = host.pageIns();
         try execute(&e, case.kind, warm, logits);
-        // A cold Darwin mapping is lazy even with .populate = true. Give
-        // decode one more untimed pass if the first one had to page it in.
-        if (mac and case.kind == .tg and !cold and pageIns() > initial) {
+        // Give decode another untimed pass if it had to load the mapping.
+        if (mac and case.kind == .tg and !cold and host.pageIns() > initial) {
             e.pos = 0;
             try execute(&e, case.kind, warm, logits);
         }
-        const ready = pageIns();
+        const ready = host.pageIns();
         var stats: Stats = .{};
+        e.weights.read_bytes = 0;
         for (0..b.runs) |r| {
             if (tty) std.debug.print("{s}   run {d}/{d}         \r", .{ name, r + 1, b.runs });
             e.pos = 0;
-            e.weights.read_bytes = 0;
             e.cache.spill_read = 0;
             const start = Io.Timestamp.now(io, .awake);
             try execute(&e, case.kind, ids, logits);
             stats.add(ids.len, start.untilNow(io, .awake).toNanoseconds());
         }
-        const faults = pageIns() -| ready;
-        if (faults != 0) std.debug.print("{s}  {d} page-ins during measured runs\n", .{ name, faults });
-        const mapped = e.weights.mappedBytes();
-        const streamed = e.weights.read_bytes;
+        const faults = host.pageIns() -| ready;
+        if (faults != 0) {
+            const sustained = @as(f64, @floatFromInt(ids.len)) * 1000 / stats.ms;
+            std.debug.print("{s}  {d} page-ins during measured runs  {d:.2} tok/s sustained\n", .{ name, faults, sustained });
+        }
+        const mapped = e.weights.mapped;
+        if (mapped < planned) std.debug.print("{s}  auto reduced mapped weights from {d} to {d} MiB\n", .{ name, planned >> 20, mapped >> 20 });
+        const streamed = e.weights.read_bytes / b.runs;
         if (b.csv) {
             const phase = tune.phase(e.x.len);
             const mode = if (head.stripes()) phase.mode else "planar";

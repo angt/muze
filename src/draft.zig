@@ -86,8 +86,14 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File) !Draft {
 }
 
 const V = @Vector(16, f32);
+// The optional assistant is mapped straight from little-endian safetensors.
+inline fn le(v: anytype) @TypeOf(v) {
+    if (@import("builtin").cpu.arch.endian() == .little) return v;
+    if (@TypeOf(v) == f16) return @bitCast(@byteSwap(@as(u16, @bitCast(v))));
+    return @byteSwap(v);
+}
 fn wide(v: @Vector(16, u16)) V {
-    return @bitCast(@as(@Vector(16, u32), v) << @splat(16));
+    return @bitCast(@as(@Vector(16, u32), le(v)) << @splat(16));
 }
 fn round(v: V) V {
     const U = @Vector(16, u32);
@@ -105,8 +111,8 @@ fn multiply(comptime quantized: bool) *const fn (*const Pool.Job, usize) void {
                 @memset(sums[0..n], @splat(0));
                 for (0..k / 256) |g| {
                     const index = r * (k / 256) + g;
-                    const scale: V = if (quantized) @splat(j.scales[index]) else undefined;
-                    const offset: V = if (quantized) @splat(j.offsets[index]) else undefined;
+                    const scale: V = if (quantized) @splat(le(j.scales[index])) else undefined;
+                    const offset: V = if (quantized) @splat(le(j.offsets[index])) else undefined;
                     for (0..8) |z| {
                         var w: [2]V = undefined;
                         if (quantized) {
@@ -156,7 +162,7 @@ fn linear(e: *E, meta: anytype, weights: anytype, x: anytype, y: anytype, n: usi
 
 fn norm(x: []f32, w: []const u16) void {
     A.norm(x, null, 1e-5, 1);
-    for (x, w) |*v, b| v.* *= A.fromBf(b);
+    for (x, w) |*v, b| v.* *= A.fromBf(le(b));
 }
 
 fn keys(d: *Draft, e: *E, layer: usize, x: []E.State, n: usize, at: usize) void {
@@ -199,8 +205,8 @@ fn convolve(d: *Draft, conv: *const Conv, x: []E.State, side: usize) void {
         const w = &d.kernel[n][side];
         const base = &conv.base[side];
         for (&x[n], 0..) |*v, i| {
-            v.* *= A.fromBf(base[0][i]) + w[0][i / 16];
-            if (n != 0) v.* += x[n - 1][i] * (A.fromBf(base[1][i]) + w[1][i / 16]);
+            v.* *= A.fromBf(le(base[0][i])) + w[0][i / 16];
+            if (n != 0) v.* += x[n - 1][i] * (A.fromBf(le(base[1][i])) + w[1][i / 16]);
         }
     }
 }
@@ -249,7 +255,7 @@ fn select(d: *Draft, sampler: Sampler, position: usize, top: []const Sampler.Ent
     var candidates: [16]Sampler.Entry = undefined;
     for (&candidates, top) |*e, v| {
         e.* = v;
-        for (hidden, &d.raw.previous[prev], &d.raw.successor[v.id]) |x, a, b| e.raw += x * A.fromBf(a) * A.fromBf(b);
+        for (hidden, &d.raw.previous[prev], &d.raw.successor[v.id]) |x, a, b| e.raw += x * A.fromBf(le(a)) * A.fromBf(le(b));
     }
     std.mem.sortUnstable(Sampler.Entry, &candidates, {}, Sampler.Entry.better);
     return sampler.pick(position, &candidates).id;
