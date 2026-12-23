@@ -5,8 +5,8 @@
     .fingerprint = 0x523a5ed2baadbcbe,
     .dependencies = .{
         .xet = .{
-            .url = "git+https://github.com/angt/xet.zig#72447bc881b7176e43eb176bce689224c8bb1d19",
-            .hash = "xet-0.1.0-2xpSQ4YOGQAyfI_R_zhoB_uqZaXjtOSDADp3Eb7iJUMJ",
+            .url = "git+https://github.com/angt/xet.zig#c18b5f6f2719f4f22f06558fcad74c2c8dfcd186",
+            .hash = "xet-0.1.0-2xpSQzGaGQCyDm-GfjYe9aOUWxEOFhUUemE4BPAy_5f2",
         },
     },
     .paths = .{
