@@ -207,7 +207,7 @@ pub fn main(init: std.process.Init) !void {
         if (e.sampler.seed) |seed| std.debug.print("temperature 1.0  top-k 64  top-p 0.95  seed {d}\n", .{seed});
     }
     while (e.pos < ids.len) {
-        const end = @min(ids.len, e.pos + e.x.len);
+        const end = @min(ids.len, e.pos + e.batch);
         const block = ids[e.pos..end];
         try e.forward(block, if (end == ids.len) .{ .rank = 1 } else .none);
         if (draft) |*d| d.record(&e, block.len);

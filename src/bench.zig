@@ -80,9 +80,9 @@ fn tokens(ids: []u32) void {
 }
 
 fn execute(e: anytype, kind: Kind, ids: []const u32, logits: *[L.vocab]f32) !void {
-    const width = if (kind == .tg) 1 else e.x.len;
     var off: usize = 0;
     while (off < ids.len) {
+        const width = if (kind == .tg) 1 else e.batch;
         const end = @min(ids.len, off + width);
         const project = kind == .tg or end == ids.len;
         try e.forward(ids[off..end], if (project) .{ .logits = logits } else .none);
@@ -174,11 +174,11 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
         e.weights.report(planned, name);
         const streamed = e.weights.read_bytes / b.runs;
         if (b.csv) {
-            const phase = tune.phase(e.x.len);
+            const phase = tune.phase(e.batch);
             const mode = if (head.stripes()) phase.mode else "planar";
             try w.print("{s},{d},{d:.3},{d:.6},{d:.6},{d},{d},{d},{d},{d},{s},{s},{d},{d},{d},{s},{d},{}\n", .{
                 name,          b.runs,      stats.ms,        stats.rate,  stats.sd(),
-                phase.workers, e.x.len,     mapped,          streamed,    e.cache.spill_read,
+                phase.workers, e.batch,     mapped,          streamed,    e.cache.spill_read,
                 cpu,           &head.magic, phase.rows,      phase.bytes, ram,
                 mode,          phase.heads, phase.transpose,
             });
@@ -219,7 +219,8 @@ test "the default and custom schedules accept only benchmark options" {
 test "fixed token stream, causal chunking and projections ignore stop tokens" {
     const T = @import("tokenizer.zig");
     const Trace = struct {
-        x: [128]void = undefined,
+        batch: usize = 128,
+        widen: bool = false,
         calls: usize = 0,
         heads: usize = 0,
         first_head: usize = 0,
@@ -230,6 +231,7 @@ test "fixed token stream, causal chunking and projections ignore stop tokens" {
             try std.testing.expectEqualSlices(u32, t.source[t.pos..][0..input.len], input);
             t.calls += 1;
             t.pos += input.len;
+            if (t.widen) t.batch = 512;
             t.last = input.len;
             switch (output) {
                 .none => {},
@@ -259,6 +261,11 @@ test "fixed token stream, causal chunking and projections ignore stop tokens" {
     try std.testing.expectEqual(1, pp.heads);
     try std.testing.expectEqual(513, pp.first_head);
     try std.testing.expectEqual(1, pp.last);
+    var cold = Trace{ .source = &ids, .batch = 64, .widen = true };
+    try execute(&cold, .pp, ids[0..512], logits);
+    try std.testing.expectEqual(2, cold.calls);
+    try std.testing.expectEqual(448, cold.last);
+    try std.testing.expectEqual(1, cold.heads);
     var tg = Trace{ .source = &ids };
     try execute(&tg, .tg, ids[0..128], logits);
     try std.testing.expectEqual(128, tg.pos);

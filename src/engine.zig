@@ -33,6 +33,7 @@ partial: []Sampler.Top,
 sampler: Sampler = .{ .seed = null },
 dump: ?[]f32 = null,
 features: []Feature,
+batch: usize,
 pos: usize = 0,
 
 pub fn kvBytes(capacity: usize) usize {
@@ -53,7 +54,10 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
     errdefer weights.deinit();
     // Allocate just the workspace needed by this prompt and verifier.
     const ram_bytes = if (tune.ram != 0) tune.ram else std.process.totalSystemMemory() catch 0;
-    const batch = promptBatch(weights.layerBytes(), draft, ram_bytes);
+    // A mapped prompt can start streaming between batches. Reserve address
+    // space for that transition, but only touch the tuned rows while hot.
+    const hot = weights.cold == L.parts.len and ram_bytes >= Weights.scan_bytes;
+    const batch = if (hot) L.max_prefill else promptBatch(weights.layerBytes(), draft, ram_bytes);
     const n = @min(capacity, @max(verify, @min(prompt, batch)));
     e.* = .{
         .weights = weights,
@@ -72,6 +76,7 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
         .norms = try a.create(Norms),
         .partial = try a.alloc(Sampler.Top, verify * tune.cores.len),
         .features = try a.alloc(Feature, if (draft) n else 0),
+        .batch = if (hot) @min(tune.prefill, n) else n,
     };
     try e.pool.startSplit(&tune.cores, @min(tune.decode.workers, tune.prompt.workers));
     e.cache.pool = &e.pool;
@@ -252,6 +257,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
             e.features[b][l / 12] = e.x[b];
         };
     }
+    if (e.weights.cold < L.parts.len) e.batch = e.x.len;
     e.pos += ids.len;
     if (outputs == 0) return;
     try e.readNorms(L.last);
