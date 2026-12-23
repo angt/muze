@@ -178,7 +178,7 @@ test "the default and custom schedules accept only benchmark options" {
     try std.testing.expectEqualStrings("file", c.model);
     try std.testing.expectEqual(Case{ .kind = .tg, .count = 1 }, c.cases[0]);
     try std.testing.expectEqual(Case{ .kind = .pp, .count = 513 }, c.cases[1]);
-    for ([_][:0]const u8{ "--lookup", "--seed", "--greedy", "--logits", "--draft", "-n", "--chat" }) |arg|
+    for ([_][:0]const u8{ "--lookup", "--seed", "--greedy", "--logits", "--draft", "-n", "--raw" }) |arg|
         try std.testing.expectError(error.UnknownOption, parse(a, &.{arg}));
     for ([_][:0]const u8{ "pp", "pp+2", "tg-2", "tg2a", "ab3", "hello" }) |arg|
         try std.testing.expectError(error.InvalidTest, parse(a, &.{arg}));

@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Tokenizer = @This();
 const normal = 200000;
 pub const bos = 200000;
+pub const eom = 200007;
 pub const eot = 200008;
 pub const eos = 200001;
 pub const start = 200022;

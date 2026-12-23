@@ -31,7 +31,7 @@ const usage =
     \\  -n N          Maximum continuation length (default 32)
     \\  --seed N      Reproduce sampling (temperature 1, top-k 64, top-p 0.95)
     \\  --greedy      Always take the highest score instead of sampling
-    \\  --chat        Single user message with direct assistant reply
+    \\  --raw         Continue raw text without the chat template
     \\  --verbose     Report the memory plan, seed and tokens on stderr
     \\  --logits FILE Save first next-token scores as little-endian f32
     \\
@@ -47,7 +47,7 @@ const Options = struct {
     lookup: usize = 1,
     seed: ?u64 = null,
     greedy: bool = false,
-    chat: bool = false,
+    raw: bool = false,
     verbose: bool = false,
     logits: ?Str = null,
     text: ?Str = null,
@@ -62,10 +62,10 @@ const Options = struct {
                 break;
             }
             if (!std.mem.startsWith(u8, arg, "-")) break;
-            const Opt = enum { @"--chat", @"--verbose", @"--update", @"--repack", @"--model", @"--logits", @"--ram", @"--draft", @"--lookup", @"--seed", @"--greedy", @"-n" };
+            const Opt = enum { @"--raw", @"--verbose", @"--update", @"--repack", @"--model", @"--logits", @"--ram", @"--draft", @"--lookup", @"--seed", @"--greedy", @"-n" };
             switch (std.meta.stringToEnum(Opt, arg) orelse return error.UnknownOption) {
                 .@"--greedy" => o.greedy = true,
-                .@"--chat" => o.chat = true,
+                .@"--raw" => o.raw = true,
                 .@"--verbose" => o.verbose = true,
                 .@"--update" => o.update = true,
                 .@"--repack" => o.repack = true,
@@ -174,7 +174,8 @@ pub fn main(init: std.process.Init) !void {
         try L.readAt(io, file, L.tok_start, bytes);
         break :blk try Tokenizer.init(a, bytes);
     };
-    const ids = try t.prompt(a, o.text.?, o.chat);
+    const chat = !o.raw;
+    const ids = try t.prompt(a, o.text.?, chat);
     if (ids.len + o.count - 1 > L.limit) return error.ContextExceeded;
     const ram = o.ram orelse blk: {
         const plan = host.memory(io);
@@ -229,7 +230,7 @@ pub fn main(init: std.process.Init) !void {
             const matched = i + 1 < available and id == block[i + 1];
             accepted += @intFromBool(matched);
             if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
-            if (id == Tokenizer.eot or id == Tokenizer.eos or (o.chat and id == 200007)) break :outer;
+            if (id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom)) break :outer;
             try Io.File.stdout().writeStreamingAll(io, t.pieces[id]);
             n += 1;
             if (n == o.count) break :outer;

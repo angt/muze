@@ -16,8 +16,7 @@ The first run downloads the weights into `muze.bin` in the working
 directory (about 14.4 GB).
 
 ```sh
-./zig-out/bin/muze -n 8 'The capital of France is'
-./zig-out/bin/muze --verbose -n 8 'The capital of France is'
+./zig-out/bin/muze hey
 ```
 
 `muze --help` lists all options.
