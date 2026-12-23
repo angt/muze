@@ -75,7 +75,9 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
     };
     try e.pool.startSplit(&tune.cores, @min(tune.decode.workers, tune.prompt.workers));
     e.cache.pool = &e.pool;
-    if (tune.reader != host.any or @import("builtin").os.tag == .macos) host.place(tune.cores[0], false);
+    // A streaming reader without a spare CPU inherits the caller's mask.
+    if (tune.reader != host.any or @import("builtin").os.tag == .macos or weights.cold == L.parts.len)
+        host.place(tune.cores[0], false);
 }
 
 pub fn deinit(e: *Engine) void {

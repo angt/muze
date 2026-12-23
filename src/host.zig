@@ -185,8 +185,26 @@ pub const Host = struct {
     cores: [max_workers]u16 = @splat(any),
     performance: usize = 0,
     efficiency: usize = 0,
+    smt: usize = 0,
+    allowed: linux.cpu_set_t = @splat(0),
     reader: u16 = any,
     model: u64 = 0,
+
+    pub fn threads(h: *const Host) usize {
+        return @min(h.cores.len, h.performance + h.efficiency + h.smt);
+    }
+
+    pub fn readerCore(h: *const Host, workers: usize) u16 {
+        if (workers >= h.threads()) return any;
+        if (h.efficiency != 0 and workers < h.performance + h.efficiency) return h.reader;
+        return h.cores[workers];
+    }
+
+    pub fn unpin(h: *const Host) bool {
+        if (!is_linux or h.cores[0] == any) return false;
+        linux.sched_setaffinity(0, &h.allowed) catch return false;
+        return true;
+    }
 
     pub fn probe(io: Io) Host {
         var h: Host = .{ .page = std.heap.pageSize(), .ram = totalRam() };
@@ -204,14 +222,23 @@ pub const Host = struct {
             if (h.ram == 0) h.ram = mem(io, "MemTotal:");
             const limit = number(read(io, "/sys/fs/cgroup/memory.max", buf[0..64]));
             if (limit != 0) h.ram = @min(limit, h.ram);
-            var allowed: linux.cpu_set_t = undefined;
-            if (linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &allowed) == 0) {
+            if (linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &h.allowed) == 0) {
                 var capacity: [@bitSizeOf(linux.cpu_set_t)]usize = @splat(0);
+                var seen: std.StaticBitSet(capacity.len) = .empty;
+                var siblings: [max_workers]u16 = undefined;
                 var peak: usize = 0;
                 for (&capacity, 0..) |*cap, id| {
-                    if (((allowed[id / 64] >> @intCast(id % 64)) & 1) == 0) continue;
+                    if (((h.allowed[id / 64] >> @intCast(id % 64)) & 1) == 0) continue;
+                    // The first listed sibling can be outside our cpuset.
                     const first = cpuValue(io, id, "topology/thread_siblings_list");
-                    if (first < id and (allowed[first / 64] >> @intCast(first % 64)) & 1 != 0) continue;
+                    if (first < id and seen.isSet(first)) {
+                        if (h.smt < siblings.len) {
+                            siblings[h.smt] = @intCast(id);
+                            h.smt += 1;
+                        }
+                        continue;
+                    }
+                    seen.set(@min(first, id));
                     cap.* = cpuValue(io, id, "cpu_capacity");
                     if (cap.* == 0) cap.* = cpuValue(io, id, "cpufreq/cpuinfo_max_freq");
                     cap.* = @max(1, cap.*);
@@ -237,6 +264,8 @@ pub const Host = struct {
                         next += 1;
                     }
                 }
+                h.smt = @min(h.smt, max_workers - next);
+                @memcpy(h.cores[next..][0..h.smt], siblings[0..h.smt]);
             }
             const id = h.cores[0];
             h.l1 = cpuValue(io, id, "cache/index0/size") * 1024;

@@ -21,7 +21,7 @@ const Pick = extern struct {
     fn valid(p: Pick, h: *const Host) bool {
         if (std.mem.findScalar(u8, p.mode.prefetches(), p.prefetch) == null) return false;
         if (p.heads != 4 and p.heads != 8 or p.transpose > 1) return false;
-        if (p.workers == 0 or p.workers > @min(h.cores.len, h.performance + h.efficiency)) return false;
+        if (p.workers == 0 or p.workers > h.threads()) return false;
         if (!std.math.isPowerOfTwo(p.rows) or p.rows < 8 or p.rows > 128) return false;
         if (p.bytes != 16 and p.bytes != 32 and p.bytes != 64) return false;
         if (p.bytes > q4.width or (p.bytes == 16 and q4.width > 16)) return false;
@@ -36,17 +36,21 @@ const Pick = extern struct {
     }
 };
 
+const batches = [_]u16{ 32, 64, 128, 256, 512 };
+const max_batch = batches[batches.len - 1];
+
 const Plan = extern struct {
     decode: Pick,
     prompt: Pick,
     cutoff: u8 = 2,
-    batch: u8 = 32,
+    pin: u8 = 1,
+    batch: u16 = 32,
 
     fn valid(p: Plan, h: *const Host) bool {
         return p.decode.valid(h) and p.prompt.valid(h) and p.prompt.prefetch == 0 and
             (p.decode.mode == .planar) == (p.prompt.mode == .planar) and
-            p.cutoff >= 2 and p.cutoff <= 17 and
-            (p.batch == 32 or p.batch == 64 or p.batch == 128);
+            p.cutoff >= 2 and p.cutoff <= 17 and p.pin <= 1 and
+            std.mem.findScalar(u16, &batches, p.batch) != null;
     }
 };
 
@@ -76,20 +80,19 @@ const Fixture = struct {
     y: []f32,
     z: []f32,
     packed_rows: ?u8 = null,
-    batches: []const u8 = &.{},
+    batches: []const u16 = &.{},
 
     fn init(a: std.mem.Allocator) !Fixture {
         const data = try a.alignedAlloc(u8, .@"64", 3 * size + projection);
         for (data, 0..) |*b, i| b.* = @intCast(1 + (i * 37) % 57);
-        const batch = 128;
-        const x = try a.alloc(q4.Input, batch);
+        const x = try a.alloc(q4.Input, max_batch);
         for (x, 0..) |*v, i| {
             const q: i8 = @intCast(i % 31 + 1);
             v.q = @splat(q);
             v.sums = @splat(@as(f32, @floatFromInt(q)) * 256);
             v.scale = 0.005;
         }
-        const len = @as(usize, batch) * fdim;
+        const len = @as(usize, max_batch) * fdim;
         return .{ .data = data, .x = x, .y = try a.alloc(f32, len), .z = try a.alloc(f32, len) };
     }
 
@@ -107,7 +110,7 @@ const Fixture = struct {
                     var out = Pool.matrix(4096, n, mode, ahead, r, tile, f.data[3 * size ..], f.x, f.y, hdim);
                     if (full) gate.up = &up;
                     var times: [5]i64 = undefined;
-                    const reps: usize = if (full) 5 else 3;
+                    const reps: usize = if (full and f.batches[0] * f.batches.len < max_batch) 5 else 3;
                     for (0..reps + 1) |i| {
                         const start = Io.Timestamp.now(pool.io, .awake);
                         for (f.batches, 0..) |batch, b| {
@@ -137,8 +140,18 @@ const Fixture = struct {
 // Screen both phases against both physical layouts. One contender per
 // worker count and kernel advances to the full FFN / output benchmark.
 fn race(io: Io, h: *const Host, fixture: Fixture, prompt: bool, packed_rows: ?u8) ![2]Trial {
-    const limit = @min(h.cores.len, h.performance + h.efficiency);
-    const counts = [_]usize{ 1, (h.performance + 1) / 2, (h.performance * 3 + 3) / 4, h.performance, (h.performance + limit + 1) / 2, limit };
+    const limit = h.threads();
+    const physical = limit - h.smt;
+    const counts = [_]usize{
+        1,
+        (h.performance + 1) / 2,
+        (h.performance * 3 + 3) / 4,
+        h.performance,
+        (h.performance + physical + 1) / 2,
+        physical,
+        (physical + limit + 1) / 2,
+        limit,
+    };
     var winners: [2][host.max_workers + modes.len]Trial = @splat(@splat(.{}));
     var f = fixture;
     f.packed_rows = packed_rows;
@@ -231,6 +244,43 @@ fn crossover(fixture: Fixture, pool: *Pool, plan: Plan) u8 {
     return cutoff;
 }
 
+// Compare the same 512 tokens for every schedule. Recheck the short
+// prompt winner against the full P-core, physical and SMT groups.
+fn tunePrompt(io: Io, h: *const Host, fixture: Fixture, plan: *Plan) !void {
+    var f = fixture;
+    const counts = [_]usize{ plan.prompt.workers, h.performance, h.threads() - h.smt, h.threads() };
+    var best: i64 = std.math.maxInt(i64);
+    for (counts, 0..) |workers, i| {
+        if (std.mem.findScalar(usize, counts[0..i], workers) != null) continue;
+        var pool: Pool = .{ .io = io };
+        try pool.start(h.cores[0..workers]);
+        defer pool.stop();
+        var pick = plan.prompt;
+        pick.workers = @intCast(workers);
+        for (batches) |b| {
+            const schedule: [max_batch / batches[0]]u16 = @splat(b);
+            f.batches = schedule[0 .. max_batch / b];
+            const us = f.measure(&pool, pick, true);
+            if (us < best) {
+                best = us;
+                plan.prompt = pick;
+                plan.batch = b;
+            }
+        }
+    }
+}
+
+// One caller serves both phases. Score its affinity at the pp512/tg128 ratio.
+fn cost(fixture: Fixture, pool: *Pool, plan: Plan) i64 {
+    var f = fixture;
+    pool.use(plan.decode.workers);
+    f.batches = &.{ 1, 1, 1 };
+    const decode = f.measure(pool, plan.decode, true);
+    pool.use(plan.prompt.workers);
+    f.batches = &.{plan.batch};
+    return decode * plan.batch + 12 * f.measure(pool, plan.prompt, true);
+}
+
 fn search(init: std.process.Init, h: *const Host) !Plan {
     const a = init.arena.allocator();
     var f = try Fixture.init(a);
@@ -238,10 +288,11 @@ fn search(init: std.process.Init, h: *const Host) !Plan {
     const decode = try race(init.io, h, f, false, null);
     const prompt = try race(init.io, h, f, true, decode[0].pick.rows);
     // Eight triples of decode and three 32-token prompts preserve the
-    // tg128 / pp512 ratio. Only the file layout is decided jointly.
+    // tg128 / pp512 ratio when choosing a shared weight layout.
     const which = @intFromBool(8 * decode[1].us + 3 * prompt[1].us < 8 * decode[0].us + 3 * prompt[0].us);
     var plan = Plan{ .decode = decode[which].pick, .prompt = prompt[which].pick };
     f.packed_rows = plan.decode.rows;
+    try tunePrompt(init.io, h, f, &plan);
     const d = plan.decode.workers;
     const p = plan.prompt.workers;
     var pool: Pool = .{ .io = init.io };
@@ -249,19 +300,17 @@ fn search(init: std.process.Init, h: *const Host) !Plan {
     defer pool.stop();
     plan.cutoff = crossover(f, &pool, plan);
     pool.use(p);
-    var fastest: i64 = std.math.maxInt(i64);
-    for ([_]u8{ 32, 64, 128 }) |b| {
-        var schedule: [4]u8 = @splat(b);
-        f.batches = schedule[0 .. 128 / b];
-        const us = f.measure(&pool, plan.prompt, true);
-        if (us < fastest) {
-            fastest = us;
-            plan.batch = b;
-        }
-    }
     try attention(a, &pool, &plan.prompt, 16);
     pool.use(d);
     try attention(a, &pool, &plan.decode, 1);
+    if (h.cores[0] != host.any and @max(d, p) > 1) {
+        const pinned = cost(f, &pool, plan);
+        if (h.unpin()) {
+            const free = cost(f, &pool, plan) + cost(f, &pool, plan);
+            host.place(h.cores[0], false);
+            plan.pin = @intFromBool(pinned + cost(f, &pool, plan) <= free);
+        }
+    }
     return plan;
 }
 
@@ -317,7 +366,7 @@ pub fn main(init: std.process.Init) !void {
     const h = Host.probe(init.io);
     var hash = std.hash.Wyhash.init(h.fingerprint());
     hash.update(@import("builtin").zig_version_string);
-    inline for (.{ "tune.zig", "pool.zig", "q4.zig", "attention.zig" }) |name| hash.update(@embedFile(name));
+    inline for (.{ "tune.zig", "host.zig", "pool.zig", "q4.zig", "attention.zig" }) |name| hash.update(@embedFile(name));
     const key = hash.final();
     const path = try std.fmt.allocPrint(a, "{s}/muze-{x}", .{ args[2], key });
     const cwd = Io.Dir.cwd();
@@ -328,7 +377,7 @@ pub fn main(init: std.process.Init) !void {
             const p = std.mem.bytesToValue(Plan, bytes);
             if (p.valid(&h)) break :blk p;
         }
-        std.debug.print("Tuning {s}, {d} performance + {d} efficiency cores, {d} MiB RAM\n", .{ @import("builtin").cpu.model.name, h.performance, h.efficiency, h.ram >> 20 });
+        std.debug.print("Tuning {s}, {d} performance + {d} efficiency cores, {d} SMT siblings, {d} MiB RAM\n", .{ @import("builtin").cpu.model.name, h.performance, h.efficiency, h.smt, h.ram >> 20 });
         const p = try search(init, &h);
         var tmp = try cwd.createFileAtomic(init.io, path, .{ .replace = true });
         defer tmp.deinit(init.io);
@@ -338,10 +387,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const stripes = plan.decode.mode != .planar;
     const workers = @max(plan.decode.workers, plan.prompt.workers);
-    const reader = if (workers < h.performance + h.efficiency)
-        (if (h.efficiency != 0) h.reader else h.cores[workers])
-    else
-        host.any;
+    const reader = h.readerCore(workers);
     const estimate = if (h.l1 == 0 and h.l3 == 0) 8 << 20 else @max(h.l2 * 2, h.l3 / 4);
     const slab = std.mem.alignForward(usize, std.math.clamp(estimate, 2 << 20, 16 << 20), h.page);
     var w: Io.Writer.Allocating = .init(a);
@@ -360,14 +406,15 @@ pub fn main(init: std.process.Init) !void {
         \\pub const reader = {d};
         \\pub const cores = [_]u16{{
     , .{ key, h.page, h.ram, h.l1, h.l2, h.l3, slab, stripes, plan.decode.prefetch, plan.cutoff, plan.batch, reader });
-    for (h.cores[0..workers]) |id| try w.writer.print("{d},", .{id});
+    for (h.cores[0..workers], 0..) |id, i| try w.writer.print("{d},", .{if (i == 0 and plan.pin == 0) host.any else id});
     try w.writer.writeAll("};\n");
     try w.writer.writeAll(
         \\pub const Phase = struct { workers: usize, rows: usize, bytes: usize, mode: []const u8, heads: usize, transpose: bool };
         \\pub fn phase(n: usize) Phase { return if (n < cutoff) decode else prompt; }
         \\
     );
-    std.debug.print("MUSE15Q{d}  prefill {d}  switch at {d} tokens  prefetch {d}\n", .{ @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff, plan.decode.prefetch });
+    const affinity = if (h.cores[0] == host.any) "" else if (plan.pin == 1) "  main pinned" else "  main unpinned";
+    std.debug.print("MUSE15Q{d}  prefill {d}  switch at {d} tokens  prefetch {d}{s}\n", .{ @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff, plan.decode.prefetch, affinity });
     try plan.decode.emit(&w.writer, "decode");
     try plan.prompt.emit(&w.writer, "prompt");
     try cwd.writeFile(init.io, .{ .sub_path = args[1], .data = w.written() });
@@ -399,4 +446,26 @@ test "cached phases may differ but must use one weight layout" {
     try std.testing.expect(!p.valid(&h));
     p.cutoff = 17;
     try std.testing.expect(p.valid(&h));
+}
+
+test "cached plans respect SMT capacity and full prompt schedules" {
+    var h = Host{ .page = 4096, .performance = 2, .smt = 2 };
+    h.cores[0..4].* = .{ 0, 2, 1, 3 };
+    try std.testing.expectEqual(2, h.readerCore(1));
+    try std.testing.expectEqual(1, h.readerCore(2));
+    try std.testing.expectEqual(host.any, h.readerCore(4));
+    const pick = Pick{ .rows = 32, .bytes = q4.width, .workers = 4, .mode = .stripe4 };
+    var p = Plan{ .decode = pick, .prompt = pick, .pin = 0 };
+    for (batches) |b| {
+        p.batch = b;
+        try std.testing.expect(p.valid(&h));
+    }
+    p.batch = 384;
+    try std.testing.expect(!p.valid(&h));
+    p.batch = 512;
+    p.pin = 2;
+    try std.testing.expect(!p.valid(&h));
+    p.pin = 1;
+    h.smt = 0;
+    try std.testing.expect(!p.valid(&h));
 }
