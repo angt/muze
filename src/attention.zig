@@ -310,7 +310,16 @@ fn prepare(q: *Query, k: *KV, rope: ?*const Rope) void {
 
 pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []Query, k: []KV, v: []const KV, gate: []const Query) !void {
     const local = L.local(layer);
-    for (q, k, rope) |*query, *key, *r| prepare(query, key, if (local) r else null);
+    const Batch = struct {
+        q: []Query,
+        k: []KV,
+        rope: ?[]const Rope,
+
+        fn run(b: @This(), i: usize) void {
+            prepare(&b.q[i], &b.k[i], if (b.rope) |r| &r[i] else null);
+        }
+    };
+    Pool.tokens(c.pool, q.len, Batch{ .q = q, .k = k, .rope = if (local) rope else null }, Batch.run);
     const keep = c.global.len / 13;
     if (!local and pos + q.len > keep) return c.spilled(layer, pos, q, k, v, gate);
     if (!local) {

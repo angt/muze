@@ -149,11 +149,15 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
         const mapped = e.weights.mappedBytes();
         const streamed = e.weights.read_bytes;
         if (b.csv) {
+            const prompt = e.x.len >= tune.prompt_min;
+            const mode = if (!head.stripes()) "planar" else if (prompt) @tagName(tune.prompt_mode) else @tagName(tune.mode);
+            const rows: usize = if (prompt) tune.prompt_rows else L.rows;
+            const bytes: usize = if (prompt) tune.prompt_bytes else tune.bytes;
             try w.print("{s},{d},{d:.3},{d:.6},{d:.6},{d},{d},{d},{d},{d},{s},{s},{d},{d},{d},{s},{d},{}\n", .{
-                name,                b.runs,      stats.ms,       stats.rate, stats.sd(),
-                tune.cores.len,      e.x.len,     mapped,         streamed,   e.cache.spill_read,
-                cpu,                 &head.magic, L.rows,         tune.bytes, ram,
-                @tagName(tune.mode), tune.heads,  tune.transpose,
+                name,           b.runs,      stats.ms,       stats.rate, stats.sd(),
+                tune.cores.len, e.x.len,     mapped,         streamed,   e.cache.spill_read,
+                cpu,            &head.magic, rows,           bytes,      ram,
+                mode,           tune.heads,  tune.transpose,
             });
         } else {
             try w.print("{s:<10} {d:5} {d:10.1} {d:11.2} {d:9.2} {d:13} {d:13}\n", .{ name, b.runs, stats.ms, stats.rate, stats.sd(), mapped >> 20, streamed >> 20 });

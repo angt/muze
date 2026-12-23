@@ -2,7 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const host = @import("host.zig");
 const q4 = @import("q4.zig");
-const Top = @import("sampler.zig").Top;
+const sampler = @import("sampler.zig");
+const Top = sampler.Top;
 const Pool = @This();
 const Counter = std.atomic.Value(u32);
 const Kernel = *const fn (*const Job, usize) void;
@@ -21,6 +22,7 @@ pub const Job = struct {
     kernel: Kernel,
     up: ?*const Job = null,
     gate: ?[]f32 = null,
+    softcap: bool = false,
     head: ?struct { partial: []Top, first: usize, dump: ?[]f32 } = null,
 
     noinline fn rank(j: *const Job, i: usize, slot: usize) void {
@@ -35,7 +37,9 @@ pub const Job = struct {
         tile.stride = j.block;
         tile.kernel(&tile, 0);
         const first = head.first + offset;
-        if (head.dump) |dump| @memcpy(dump[first..][0..rows], scratch[0..rows]);
+        if (head.dump) |dump| for (dump[first..][0..rows], scratch[0..rows]) |*v, raw| {
+            v.* = sampler.cap(raw);
+        };
         for (0..j.x.len) |b| {
             const top = &head.partial[slot * j.x.len + b];
             top.feed(first, scratch[b * j.block ..][0..rows]);
@@ -45,6 +49,12 @@ pub const Job = struct {
     fn execute(j: *const Job, i: usize, slot: usize) void {
         if (j.head != null) return j.rank(i, slot);
         j.kernel(j, i);
+        if (j.softcap) {
+            const begin = i * j.block;
+            const end = @min(begin + j.block, j.data.len / (6656 / 256 * 132));
+            for (j.out[begin..end]) |*v| v.* = sampler.cap(v.*);
+            return;
+        }
         // A mapped pair computes both tiles. A streamed up projection
         // consumes the gate computed earlier in the same pass.
         if (j.up) |up| up.kernel(up, i) else if (j.gate == null) return;
@@ -64,14 +74,14 @@ pub fn swiglu(gate: []f32, up: []const f32) void {
     for (gate, up) |*g, u| g.* = g.* / (1 + @exp(-g.*)) * u;
 }
 
-pub const Mode = enum(u8) { planar, stripe2, stripe4, half4, stripe8, _ };
+pub const Mode = q4.Mode;
 
 // row_tile describes the planar Q1 file. Q2 always uses 16-row stripes.
 pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
     const reuse = switch (mode) {
-        .stripe2 => 2,
+        .stripe2, .masked, .ahead => 2,
         .stripe8 => 8,
-        .stripe4, .half4, .planar => 4,
+        .stripe4, .half4, .mm4, .planar => 4,
         _ => unreachable,
     };
     const row_bytes = k / 256 * 132;
@@ -100,7 +110,7 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, block: 
                 inline for (.{ 8, 4, 2, 1 }) |batch| {
                     if (batch > reuse) continue;
                     while (b + batch <= j.x.len) : (b += batch)
-                        q4.Stripe.mul(stripe, n, batch, if (mode == .half4 and batch == 4) 8 else 16, j.x[b..], j.out[b * j.stride + row ..], j.stride);
+                        q4.Stripe.mul(stripe, n, batch, mode, j.x[b..], j.out[b * j.stride + row ..], j.stride);
                 }
             }
         }
@@ -169,6 +179,22 @@ fn worker(p: *Pool, id: u16, slot: usize) void {
         p.work(slot);
         if (p.pending.fetchSub(1, .acq_rel) == 1) p.io.futexWake(u32, &p.pending.raw, 1);
     }
+}
+
+// The per-token transforms have disjoint outputs. Small batches stay on
+// the caller to avoid a barrier on the decode path.
+pub fn tokens(p: ?*Pool, n: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize) void) void {
+    if (p == null or n < 8 or p.?.running == 0) {
+        for (0..n) |i| f(ctx, i);
+        return;
+    }
+    const Task = struct {
+        fn apply(j: *const Job, i: usize) void {
+            const arg: *const @TypeOf(ctx) = @ptrCast(@alignCast(j.data.ptr));
+            f(arg.*, i);
+        }
+    };
+    p.?.run(.{ .data = std.mem.asBytes(&ctx), .out = &.{}, .stride = 0, .count = n, .kernel = Task.apply });
 }
 
 pub fn run(p: *Pool, j: Job) void {

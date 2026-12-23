@@ -43,7 +43,7 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
     weights.stripes = head.stripes();
     errdefer weights.deinit();
     // Allocate just the workspace needed by this prompt and verifier.
-    const batch: usize = if (weights.cold < L.last) L.max_prefill else tune.prefill;
+    const batch = promptBatch(weights.cold, draft);
     const n = @min(capacity, @max(verify, @min(prompt, batch)));
     e.* = .{
         .weights = weights,
@@ -83,9 +83,11 @@ fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize,
     // work across the pool even when the file was tuned for another host.
     const count = bytes.len / (k / 256 * 132);
     const min_rows: usize = if (e.weights.stripes) 16 else 8;
-    var block: usize = @max(min_rows, L.rows);
+    const prompt = n >= tune.prompt_min;
+    var block: usize = @max(min_rows, if (prompt) @as(usize, tune.prompt_rows) else L.rows);
     while (block > min_rows and block * tune.cores.len > count) block /= 2;
     const tile = if (e.weights.stripes) null else L.tileRows(s.n, e.weights.packed_rows);
+    if (prompt) return Pool.matrix(k, tune.prompt_bytes, tune.prompt_mode, block, tile, bytes, e.inputs[0..n], out, s.n);
     return Pool.matrix(k, tune.bytes, tune.mode, block, tile, bytes, e.inputs[0..n], out, s.n);
 }
 
@@ -97,6 +99,7 @@ fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void 
         const bytes = try e.weights.take(id, off);
         const first = off / (k / 256 * 132);
         var task = e.job(k, s, bytes, n, out[first..]);
+        task.softcap = s.kind == .head;
         if (s.kind == .up) task.gate = flat(e.swish)[first..];
         e.pool.run(task);
         e.weights.release(id);
@@ -130,28 +133,45 @@ fn readNorms(e: *Engine, id: usize) !void {
     for (flat(e.norms[0..4])[0..values.len], values) |*w, v| w.* = Cache.fromBf(v) + delta;
 }
 
-fn pre(e: *Engine, n: usize, idx: usize) void {
+fn pre(e: *Engine, b: usize, idx: usize) void {
     const V = @Vector(16, f32);
-    for (0..n) |b| {
-        const r: V = @splat(Cache.factor(&e.x[b], 1e-5, 1));
-        var peak: V = @splat(0);
-        for (0..L.h / 16) |i| {
-            const j = i * 16;
-            const x: V = e.x[b][j..][0..16].*;
-            const w: V = e.norms[idx][j..][0..16].*;
-            const v = x * r * w;
-            e.temp[b][j..][0..16].* = v;
-            peak = @max(peak, @abs(v));
-        }
-        e.inputs[b].fromPeak(&e.temp[b], @reduce(.Max, peak));
+    const r: V = @splat(Cache.factor(&e.x[b], 1e-5, 1));
+    var peak: V = @splat(0);
+    for (0..L.h / 16) |i| {
+        const j = i * 16;
+        const x: V = e.x[b][j..][0..16].*;
+        const w: V = e.norms[idx][j..][0..16].*;
+        const v = x * r * w;
+        e.temp[b][j..][0..16].* = v;
+        peak = @max(peak, @abs(v));
     }
+    e.inputs[b].fromPeak(&e.temp[b], @reduce(.Max, peak));
 }
 
-fn post(e: *Engine, n: usize, idx: usize) void {
-    for (0..n) |b| {
-        const r = Cache.factor(&e.temp[b], 1e-8, 1);
-        for (&e.x[b], &e.temp[b], &e.norms[idx]) |*x, y, w| x.* += y * r * w;
-    }
+fn post(e: *Engine, b: usize, idx: usize) void {
+    const r = Cache.factor(&e.temp[b], 1e-8, 1);
+    for (&e.x[b], &e.temp[b], &e.norms[idx]) |*x, y, w| x.* += y * r * w;
+}
+
+fn beforeAttention(e: *Engine, b: usize) void {
+    e.pre(b, 0);
+}
+
+fn afterAttention(e: *Engine, b: usize) void {
+    e.inputs[b].quantize(&e.q[b]);
+}
+
+fn beforeFfn(e: *Engine, b: usize) void {
+    e.post(b, 1);
+    e.pre(b, 2);
+}
+
+fn afterGate(e: *Engine, b: usize) void {
+    e.inputs[b].quantize(&e.swish[b]);
+}
+
+fn afterFfn(e: *Engine, b: usize) void {
+    e.post(b, 3);
 }
 
 // The last row can be materialized as model logits without touching
@@ -182,17 +202,16 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     for (0..L.layers) |l| {
         const id = L.base(l);
         try e.readNorms(id);
-        e.pre(n, 0);
+        Pool.tokens(&e.pool, n, e, beforeAttention);
         try e.projections(id + 1, n, &.{ flat(e.q), flat(e.k), flat(e.v), flat(e.gate) });
         try e.cache.applyBatch(l, e.pos, e.rope[0..n], e.q[0..n], e.k[0..n], e.v[0..n], e.gate[0..n]);
-        for (0..n) |b| e.inputs[b].quantize(&e.q[b]);
+        Pool.tokens(&e.pool, n, e, afterAttention);
         try e.matrix(L.q, id + 5, n, flat(e.temp));
-        e.post(n, 1);
-        e.pre(n, 2);
+        Pool.tokens(&e.pool, n, e, beforeFfn);
         try e.projections(id + 6, n, &.{ flat(e.swish), flat(e.up) });
-        for (0..n) |b| e.inputs[b].quantize(&e.swish[b]);
+        Pool.tokens(&e.pool, n, e, afterGate);
         try e.matrix(L.f, id + 8, n, flat(e.temp));
-        e.post(n, 3);
+        Pool.tokens(&e.pool, n, e, afterFfn);
         if (e.features.len != 0 and l % 12 == 1) for (0..n) |b| {
             e.features[b][l / 12] = e.x[b];
         };
@@ -206,7 +225,6 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     }
     if (output == .logits) {
         try e.matrix(L.h, L.last + 1, 1, output.logits);
-        for (output.logits) |*score| score.* = Sampler.cap(score.*);
     } else try e.vocabulary(outputs, if (e.sampler.seed == null) 1 else Sampler.k);
 }
 
@@ -237,4 +255,26 @@ pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
 pub fn row(e: *const Engine, b: usize) []const Sampler.Entry {
     const top = &e.partial[b];
     return top.items[0..top.len];
+}
+
+// Amortize cold reads across a longer prompt. Limit the activation
+// workspace to 1/64 of host RAM and 1/8 of the weights saved per pass,
+// keeping the original 128-token floor on small machines and short tails.
+fn promptBatch(cold: usize, draft: bool) usize {
+    if (cold >= L.last) return tune.prefill;
+    const tail = L.parts[L.last].start - L.parts[cold].start;
+    const bytes = 2 * (@sizeOf(State) + @sizeOf(Cache.Query) + @sizeOf(Cache.KV) + @sizeOf(Ffn)) +
+        @sizeOf(Cache.Rope) + @sizeOf(q4.Input) + (if (draft) @as(usize, @sizeOf(Feature)) else 0);
+    const n = @min(tune.ram / 64, tail / 8) / bytes;
+    return std.math.floorPowerOfTwo(usize, std.math.clamp(n, 128, L.max_prefill));
+}
+
+test "long cold prompts amortize reads while mapped prompts use the tuned batch" {
+    try std.testing.expectEqual(tune.prefill, promptBatch(L.last, false));
+    try std.testing.expectEqual(tune.prefill, promptBatch(L.parts.len, false));
+    try std.testing.expectEqual(128, promptBatch(L.last - 1, false));
+    const full = promptBatch(1, false);
+    try std.testing.expect(full >= 128 and full <= L.max_prefill and std.math.isPowerOfTwo(full));
+    try std.testing.expect(promptBatch(1, true) <= full);
+    if (tune.ram >= 9 << 30) try std.testing.expectEqual(512, full);
 }

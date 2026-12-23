@@ -136,6 +136,8 @@ pub const Host = struct {
                     cap.* = @max(1, cap.*);
                     peak = @max(peak, cap.*);
                 }
+                // Keep the faster cores first, then let the tuner try the
+                // rest. Retain the last slow core for I/O when it is spare.
                 for (capacity, 0..) |cap, id| {
                     if (cap == 0) continue;
                     if (cap * 10 < peak * 9) {
@@ -144,6 +146,14 @@ pub const Host = struct {
                     } else if (h.performance < max_workers) {
                         h.cores[h.performance] = @intCast(id);
                         h.performance += 1;
+                    }
+                }
+                var next = h.performance;
+                for (capacity, 0..) |cap, id| {
+                    if (next == max_workers) break;
+                    if (cap != 0 and cap * 10 < peak * 9) {
+                        h.cores[next] = @intCast(id);
+                        next += 1;
                     }
                 }
             }

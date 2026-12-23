@@ -213,7 +213,6 @@ pub fn main(init: std.process.Init) !void {
         const out = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         defer out.close(io);
         const scores = e.dump.?;
-        for (scores) |*score| score.* = Sampler.cap(score.*);
         try out.writeStreamingAll(io, std.mem.sliceAsBytes(scores));
         std.heap.page_allocator.free(scores);
         e.dump = null;

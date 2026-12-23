@@ -4,6 +4,8 @@ const std = @import("std");
 const Io = std.Io;
 const tune = @import("tune");
 const L = @import("layout.zig");
+const linux = std.os.linux;
+const os = @import("builtin").os.tag;
 const host = @import("host.zig");
 const q4 = @import("q4.zig");
 const Weights = @This();
@@ -18,6 +20,7 @@ const Slot = struct {
 };
 io: Io,
 file: Io.File,
+direct: ?i32 = null,
 packed_rows: usize,
 stripes: bool = false,
 mapping: ?Io.File.MemoryMap = null,
@@ -37,7 +40,15 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, bud
     while (w.cold < L.parts.len and L.parts[w.cold].end() - begin <= prefix) w.cold += 1;
     if (w.cold < L.parts.len) {
         for (&w.slots) |*s| s.* = .{ .bytes = try a.alignedAlloc(u8, .fromByteUnits(L.page), slab) };
-        if (@import("builtin").os.tag == .macos) _ = std.c.fcntl(file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+        if (os == .macos) _ = std.c.fcntl(file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+        if (os == .linux) {
+            // A separate description keeps unaligned embedding reads buffered.
+            // Reopen the same inode even if an update replaced the pack.
+            var path: [48]u8 = undefined;
+            const name = std.fmt.bufPrintSentinel(&path, "/proc/self/fd/{d}", .{file.handle}, 0) catch unreachable;
+            const fd = linux.open(name, .{ .DIRECT = true, .CLOEXEC = true }, 0);
+            if (linux.errno(fd) == .SUCCESS) w.direct = @intCast(fd);
+        }
     }
     if (hot) w.vocab = try map(io, file, head.start, head.len);
     if (w.cold > 1) w.mapping = try map(io, file, begin, L.parts[w.cold - 1].end() - begin);
@@ -59,6 +70,10 @@ pub fn mappedBytes(w: *const Weights) usize {
 
 pub fn deinit(w: *Weights) void {
     w.stop();
+    if (os == .linux) if (w.direct) |fd| {
+        _ = linux.close(fd);
+    };
+    if (os == .macos and w.cold < L.parts.len) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
     if (w.mapping) |*mm| mm.destroy(w.io);
     if (w.vocab) |*mm| mm.destroy(w.io);
 }
@@ -96,7 +111,9 @@ pub fn stop(w: *Weights) void {
 fn chunk(w: *const Weights, s: L.Section) usize {
     if (s.k == 0) return s.len;
     const size = s.tile(if (w.stripes) 16 else w.packed_rows);
-    return slab / size * size;
+    const aligned = size * (L.page / std.math.gcd(size, L.page));
+    const step = if (aligned <= slab) aligned else size;
+    return slab / step * step;
 }
 
 fn produce(w: *Weights, first: usize, end: usize) void {
@@ -111,14 +128,20 @@ fn produce(w: *Weights, first: usize, end: usize) void {
             slot.free.reset();
             if (w.cancel.load(.acquire)) return;
             const n = @min(s.end() - pos, step);
-            L.readAt(w.io, w.file, pos, slot.bytes[0..n]) catch |err| {
+            // A device can require stricter alignment or reject direct I/O.
+            // On a partial read retry the entire slab through the regular fd.
+            const bypass = if (os == .linux and w.direct != null) blk: {
+                const bytes = std.mem.alignForward(usize, n, L.page);
+                const got = linux.pread(w.direct.?, slot.bytes.ptr, bytes, @intCast(pos));
+                break :blk linux.errno(got) == .SUCCESS and got >= n;
+            } else false;
+            if (!bypass) L.readAt(w.io, w.file, pos, slot.bytes[0..n]) catch |err| {
                 slot.err = err;
                 slot.ready.set(w.io);
                 return;
             };
             slot.ready.set(w.io);
-            if (@import("builtin").os.tag == .linux) {
-                const linux = std.os.linux;
+            if (os == .linux and !bypass) {
                 _ = linux.fadvise(w.file.handle, @intCast(pos), @intCast(n), linux.POSIX_FADV.DONTNEED);
             }
             pos += n;
@@ -172,4 +195,43 @@ test "mapped and streamed tiles agree, early stop joins, truncation propagates" 
     stream.stop();
     try stream.start(3, false);
     try std.testing.expectError(error.ShortRead, stream.take(3, 0));
+}
+
+test "a multi-slab down projection keeps tile boundaries and a short tail" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const f = try dir.dir.createFile(io, "down", .{ .read = true });
+    defer f.close(io);
+    const id = L.base(0) + 8;
+    const s = L.parts[id];
+    try f.setLength(io, s.end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = try init(arena.allocator(), io, f, 128, 0, false);
+    defer w.deinit();
+    for ([_]bool{ true, false }) |stripes| {
+        w.stripes = stripes;
+        const step = w.chunk(s);
+        try std.testing.expect(step > 0 and step <= slab);
+        try std.testing.expectEqual(0, step % s.tile(if (stripes) 16 else 128));
+        var pos: usize = 0;
+        while (pos < s.len) : (pos += step) {
+            const tag: u8 = @intCast(pos / step + 1);
+            try f.writePositionalAll(io, &.{tag}, s.start + pos);
+            try f.writePositionalAll(io, &.{~tag}, s.start + @min(pos + step, s.len) - 1);
+        }
+        try w.start(id, false);
+        pos = 0;
+        while (pos < s.len) {
+            const bytes = try w.take(id, pos);
+            const tag: u8 = @intCast(pos / step + 1);
+            try std.testing.expectEqual(@min(s.len - pos, step), bytes.len);
+            try std.testing.expectEqual(tag, bytes[0]);
+            try std.testing.expectEqual(~tag, bytes[bytes.len - 1]);
+            pos += bytes.len;
+            w.release(id);
+        }
+        w.stop();
+    }
 }

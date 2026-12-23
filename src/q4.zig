@@ -73,12 +73,14 @@ pub fn unpack(dst: *[256]f32, codes: *const Code, p: Param) void {
     }
 }
 
+pub const i8mm = cpu.arch == .aarch64 and cpu.has(.aarch64, .i8mm);
 pub const wide = cpu.arch == .x86_64 and cpu.has(.x86, .avx512vnni) and cpu.has(.x86, .avx512bw);
 const vnni256 = cpu.arch == .x86_64 and (cpu.has(.x86, .avxvnni) or (wide and cpu.has(.x86, .avx512vl)));
 pub const width = if (wide) 64 else if (cpu.arch == .x86_64 and cpu.has(.x86, .avx2)) 32 else 16;
 
 // Fixed-width dot products for Zig's LLVM backend. These names are compiler
 // intrinsics. No external object or runtime implementation is involved.
+extern fn @"llvm.aarch64.neon.smmla.v4i32.v16i8"(@Vector(4, i32), @Vector(16, i8), @Vector(16, i8)) @Vector(4, i32);
 extern fn @"llvm.aarch64.neon.sdot.v4i32.v16i8"(@Vector(4, i32), @Vector(16, i8), @Vector(16, i8)) @Vector(4, i32);
 extern fn @"llvm.x86.avx512.vpdpbusd.256"(@Vector(8, i32), @Vector(32, u8), @Vector(32, i8)) @Vector(8, i32);
 extern fn @"llvm.x86.avx512.vpdpbusd.512"(@Vector(16, i32), @Vector(64, u8), @Vector(64, i8)) @Vector(16, i32);
@@ -114,6 +116,29 @@ pub inline fn dot(comptime n: usize, code: *const Code, x: *const [256]i8) i32 {
     return @reduce(.Add, lo + hi);
 }
 
+pub const Mode = enum(u8) {
+    planar,
+    stripe2,
+    stripe4,
+    half4,
+    stripe8,
+    mm4,
+    masked,
+    ahead,
+    _,
+
+    pub fn supports(mode: Mode, n: usize) bool {
+        return switch (mode) {
+            .planar, .stripe2, .stripe4, .ahead => true,
+            .half4 => n < 64,
+            .stripe8 => n == 64,
+            .mm4 => i8mm and n == 16,
+            .masked => (n == 32 and vnni256) or (n == 64 and wide),
+            _ => false,
+        };
+    }
+};
+
 // Q2. A group covers 16 output rows. Each word of four codes multiplies
 // the same four activations, leaving one exact integer dot per SIMD lane.
 pub const Stripe = extern struct {
@@ -132,33 +157,91 @@ pub const Stripe = extern struct {
         p.* = .{ .scale = s.scale[lane], .offset = s.offset[lane] };
     }
 
+    // Four prompt tokens x eight rows. Zip adjacent Q2 words into the
+    // two contiguous 8-byte rows that SMMLA expects. Keep the pack shared
+    // with SDOT decode and put lanes back in row order before correction.
+    fn mm4(groups: []const Stripe, x: []const Input, out: []f32, stride: usize) void {
+        const I = @Vector(4, i32);
+        const V = @Vector(4, f32);
+        const W = @Vector(4, u32);
+        const B = @Vector(16, u8);
+        for (0..2) |part| {
+            const start = part * 8;
+            var sums: [4][2]V = @splat(@splat(@splat(0)));
+            for (groups, 0..) |*group, g| {
+                var acc: [2][4]I = @splat(@splat(@splat(0)));
+                for (0..16) |i| {
+                    inline for (0..2) |z| {
+                        const off = start * 4 + z * 16;
+                        const a: W = @bitCast(@as(B, group.codes[2 * i][off..][0..16].*));
+                        const b: W = @bitCast(@as(B, group.codes[2 * i + 1][off..][0..16].*));
+                        inline for (0..2) |j| {
+                            const w: B = @bitCast(@shuffle(u32, a, b, if (j == 0) [_]i32{ 0, -1, 1, -2 } else [_]i32{ 2, -3, 3, -4 }));
+                            inline for (0..2) |p| {
+                                const dotp = &acc[p][2 * z + j];
+                                inline for (0..2) |high| {
+                                    const k = g * 256 + high * 128 + i * 8;
+                                    const q = x[2 * p].q[k..][0..8].* ++ x[2 * p + 1].q[k..][0..8].*;
+                                    const v = if (high == 0) w & @as(B, @splat(15)) else w >> @splat(4);
+                                    dotp.* = @"llvm.aarch64.neon.smmla.v4i32.v16i8"(dotp.*, q, @bitCast(v));
+                                }
+                            }
+                        }
+                    }
+                }
+                inline for (0..2) |z| {
+                    const scale: V = @floatCast(@as(@Vector(4, f16), group.scale[start + z * 4 ..][0..4].*));
+                    const offset: V = @floatCast(@as(@Vector(4, f16), group.offset[start + z * 4 ..][0..4].*));
+                    inline for (0..4) |b| {
+                        const pair = &acc[b / 2];
+                        const s = @shuffle(i32, pair[2 * z], pair[2 * z + 1], if (b % 2 == 0) [_]i32{ 0, 1, -1, -2 } else [_]i32{ 2, 3, -3, -4 });
+                        const corrected = @mulAdd(V, offset, @splat(x[b].sums[g]), @floatFromInt(s));
+                        sums[b][z] = @mulAdd(V, corrected, scale, sums[b][z]);
+                    }
+                }
+            }
+            inline for (0..4) |b| {
+                inline for (0..2) |z| out[b * stride + start + z * 4 ..][0..4].* = sums[b][z] * @as(V, @splat(x[b].scale));
+            }
+        }
+    }
+
     inline fn wordDot(comptime n: usize, acc: @Vector(n / 4, i32), w: @Vector(n, u8), x: *const [16]i8, comptime lane: usize) @Vector(n / 4, i32) {
         const I = @Vector(n / 4, i32);
         const words: @Vector(4, i32) = @bitCast(@as(@Vector(16, i8), x.*));
         return madd(n, acc, w, @bitCast(@as(I, @splat(words[lane]))));
     }
 
-    pub fn mul(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, x: []const Input, out: []f32, stride: usize) void {
+    pub fn mul(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime mode: Mode, x: []const Input, out: []f32, stride: usize) void {
         @setEvalBranchQuota(8192);
-        inline for (0..16 / rows) |part| panel(groups, n, batch, rows, part * rows, x, out, stride);
+        if (mode == .mm4 and batch == 4) return mm4(groups, x, out, stride);
+        const rows = if (mode == .half4 and batch == 4) 8 else 16;
+        inline for (0..16 / rows) |part| panel(groups, n, batch, rows, part * rows, mode, x, out, stride);
     }
 
-    inline fn panel(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, comptime start: usize, x: []const Input, out: []f32, stride: usize) void {
+    inline fn panel(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, comptime start: usize, comptime mode: Mode, x: []const Input, out: []f32, stride: usize) void {
         const blocks = rows * 4 / n;
         const lanes = n / 4;
         const I = @Vector(lanes, i32);
         const V = @Vector(lanes, f32);
         const W = @Vector(n, u8);
         const chains = if (batch * blocks == 1) 4 else if (batch * blocks <= 4) 2 else 1;
+        // VNNI accepts unsigned bytes. Leave high nibbles scaled by 16
+        // until the final integer reduction. AVX2 pairs would saturate.
+        const masked = mode == .masked and batch == 1;
         var sums: [batch][blocks]V = @splat(@splat(@splat(0)));
         for (groups, 0..) |*group, g| {
             var a: [batch][blocks][chains]I = @splat(@splat(@splat(@splat(0))));
             for (0..8) |i| {
+                if (mode == .ahead and batch == 1 and g + 1 < groups.len) {
+                    const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
+                    inline for (0..4 / step) |j| @prefetch(&groups[g + 1].codes[4 * i + j * step], .{});
+                }
                 inline for (0..4) |j| {
                     inline for (0..blocks) |z| {
                         const w: W = group.codes[4 * i + j][start * 4 + z * n ..][0..n].*;
                         const lo = w & @as(W, @splat(15));
-                        const hi = w >> @splat(4);
+                        const hi = if (masked) w & @as(W, @splat(0xf0)) else w >> @splat(4);
                         inline for (0..batch) |b| {
                             const q = x[b].q[g * 256 + i * 16 ..];
                             const l = &a[b][z][2 * j % chains];
@@ -174,7 +257,16 @@ pub const Stripe = extern struct {
                 const offset: V = @floatCast(@as(@Vector(lanes, f16), group.offset[start + z * lanes ..][0..lanes].*));
                 inline for (0..batch) |b| {
                     var s = a[b][z][0];
-                    inline for (1..chains) |j| s += a[b][z][j];
+                    if (masked) {
+                        var hi = a[b][z][1];
+                        if (chains == 4) {
+                            s += a[b][z][2];
+                            hi += a[b][z][3];
+                        }
+                        s += hi >> @splat(4);
+                    } else {
+                        inline for (1..chains) |j| s += a[b][z][j];
+                    }
                     const corrected = @mulAdd(V, offset, @splat(x[b].sums[g]), @floatFromInt(s));
                     sums[b][z] = @mulAdd(V, corrected, scale, sums[b][z]);
                 }

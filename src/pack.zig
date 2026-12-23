@@ -359,8 +359,8 @@ test "striped and planar kernels agree across a half-full final job" {
         try std.testing.expectEqualSlices(u8, planar, back);
         inline for (.{ 16, 32, 64 }) |width| {
             if (width > q4.width) continue;
-            inline for (.{ .stripe2, .stripe4, .half4, .stripe8 }) |mode| {
-                if ((mode == .half4 and width == 64) or (mode == .stripe8 and width != 64)) continue;
+            inline for (std.enums.values(Pool.Mode)) |mode| {
+                if (comptime mode == .planar or !mode.supports(width)) continue;
                 @memset(&z, std.math.nan(f32));
                 pool.runMany(&.{
                     Pool.matrix(k, width, mode, 32, tile, planar, inputs, &y, rows),
@@ -463,7 +463,18 @@ test "fused vocabulary selection and logit export match full rows with a short t
         var job = Pool.matrix(L.h, q4.width, .stripe4, 128, if (striped) null else 64, if (striped) stripes else planar, inputs, &.{}, rows);
         job.head = .{ .partial = partial, .first = 0, .dump = dump };
         pool.run(job);
-        try std.testing.expectEqualSlices(f32, full[0..rows], dump);
+        for (dump, full[0..rows]) |got, raw| try std.testing.expectEqual(Sampler.cap(raw), got);
+
+        // The benchmark materializes the same softcapped logits without ranking.
+        // Leave canaries on both sides to check the streamed short tail.
+        var scores: [rows + 2]f32 = @splat(-99);
+        job.out = scores[1..];
+        job.x = inputs[0..1];
+        job.head = null;
+        job.softcap = true;
+        pool.run(job);
+        try std.testing.expectEqualSlices(f32, dump, scores[1..][0..rows]);
+        try std.testing.expect(scores[0] == -99 and scores[rows + 1] == -99);
         for (partial[0..batch], 0..) |*top, b| {
             for (1..3) |w| top.merge(&partial[w * batch + b]);
             try top.sort();
