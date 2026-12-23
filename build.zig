@@ -13,10 +13,6 @@ pub fn build(b: *std.Build) void {
     run.has_side_effects = true;
     const config = run.addOutputFileArg2("tune_config.zig", .{});
     run.addDirectoryArg(.cache_root);
-    const workload = b.option(enum { balanced, decode, draft, prefill }, "workload", "Tuning workload, default balanced") orelse .balanced;
-    const verify = b.option(u8, "verify", "Verification width for the draft workload") orelse 4;
-    run.addArg(@tagName(workload));
-    run.addArg(b.fmt("{d}", .{verify}));
     run.addPassthruArgs();
     if (force) run.addArg("--retune");
     b.step("tune", "Probe and benchmark this host").dependOn(&run.step);

@@ -7,6 +7,7 @@ const Cache = @import("attention.zig");
 const Pool = @import("pool.zig");
 const Sampler = @import("sampler.zig");
 const q4 = @import("q4.zig");
+const host = @import("host.zig");
 const Engine = @This();
 
 pub const State = [L.h]f32;
@@ -33,6 +34,14 @@ sampler: Sampler = .{ .seed = null },
 dump: ?[]f32 = null,
 features: []Feature,
 pos: usize = 0,
+
+pub fn kvBytes(capacity: usize) usize {
+    return Cache.localBytes(capacity) + Cache.globalBytes(capacity);
+}
+
+pub fn autoBudget(plan: host.Plan, capacity: usize, extra: usize) usize {
+    return plan.withWeights(kvBytes(capacity) + extra, Weights.scan_bytes);
+}
 
 pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, prompt: usize, capacity: usize, ram: usize, verify: usize, draft: bool) !void {
     const local = Cache.localBytes(capacity);
@@ -63,9 +72,9 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
         .partial = try a.alloc(Sampler.Top, verify * tune.cores.len),
         .features = try a.alloc(Feature, if (draft) n else 0),
     };
-    try e.pool.start(&tune.cores);
+    try e.pool.startSplit(&tune.cores, @min(tune.decode.workers, tune.prompt.workers));
     e.cache.pool = &e.pool;
-    if (tune.reader != @import("host.zig").any or @import("builtin").os.tag == .macos) @import("host.zig").place(tune.cores[0], false);
+    if (tune.reader != host.any or @import("builtin").os.tag == .macos) host.place(tune.cores[0], false);
 }
 
 pub fn deinit(e: *Engine) void {
@@ -83,12 +92,14 @@ fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize,
     // work across the pool even when the file was tuned for another host.
     const count = bytes.len / (k / 256 * 132);
     const min_rows: usize = if (e.weights.stripes) 16 else 8;
-    const prompt = n >= tune.prompt_min;
-    var block: usize = @max(min_rows, if (prompt) @as(usize, tune.prompt_rows) else L.rows);
-    while (block > min_rows and block * tune.cores.len > count) block /= 2;
+    const phase = tune.phase(n);
+    var block = @max(min_rows, phase.rows);
+    while (block > min_rows and block * phase.workers > count) block /= 2;
     const tile = if (e.weights.stripes) null else L.tileRows(s.n, e.weights.packed_rows);
-    if (prompt) return Pool.matrix(k, tune.prompt_bytes, tune.prompt_mode, block, tile, bytes, e.inputs[0..n], out, s.n);
-    return Pool.matrix(k, tune.bytes, tune.mode, block, tile, bytes, e.inputs[0..n], out, s.n);
+    // Ranking passes the kernel a slice starting at the first row of a tile.
+    if (s.kind == .head) block = @max(block, tile orelse 16);
+    if (n < tune.cutoff) return Pool.matrix(k, tune.decode.bytes, @field(Pool.Mode, tune.decode.mode), block, tile, bytes, e.inputs[0..n], out, s.n);
+    return Pool.matrix(k, tune.prompt.bytes, @field(Pool.Mode, tune.prompt.mode), block, tile, bytes, e.inputs[0..n], out, s.n);
 }
 
 fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void {
@@ -190,8 +201,9 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
         .rank => |count| count,
         .logits => 1,
     };
-    const n = ids.len;
+    var n = ids.len;
     if (n == 0 or n > e.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
+    e.pool.use(tune.phase(n).workers);
     try e.weights.start(1, outputs != 0);
     defer e.weights.stop();
     for (ids, 0..) |id, b| {
@@ -205,6 +217,15 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
         Pool.tokens(&e.pool, n, e, beforeAttention);
         try e.projections(id + 1, n, &.{ flat(e.q), flat(e.k), flat(e.v), flat(e.gate) });
         try e.cache.applyBatch(l, e.pos, e.rope[0..n], e.q[0..n], e.k[0..n], e.v[0..n], e.gate[0..n]);
+        // Once the last layer has saved every KV, only the requested
+        // suffix needs an output projection, residual and FFN.
+        if (l + 1 == L.layers and outputs < n) {
+            if (outputs == 0) break;
+            @memmove(e.x[0..outputs], e.x[n - outputs .. n]);
+            @memmove(e.q[0..outputs], e.q[n - outputs .. n]);
+            n = outputs;
+            e.pool.use(tune.phase(n).workers);
+        }
         Pool.tokens(&e.pool, n, e, afterAttention);
         try e.matrix(L.q, id + 5, n, flat(e.temp));
         Pool.tokens(&e.pool, n, e, beforeFfn);
@@ -216,10 +237,10 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
             e.features[b][l / 12] = e.x[b];
         };
     }
-    e.pos += n;
+    e.pos += ids.len;
     if (outputs == 0) return;
     try e.readNorms(L.last);
-    for (e.x[n - outputs .. n], 0..) |*x, i| {
+    for (e.x[0..outputs], 0..) |*x, i| {
         Cache.norm(x, &e.norms[0], 1e-5, 1);
         e.inputs[i].quantize(x);
     }
@@ -233,21 +254,21 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
 pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
     const id = L.last + 1;
     const s = L.parts[id];
-    const partial = e.partial[0 .. n * tune.cores.len];
+    const workers = tune.phase(n).workers;
+    e.pool.use(workers);
+    const partial = e.partial[0 .. n * workers];
     for (partial) |*top| top.* = .{ .limit = limit };
-    const tile = if (e.weights.stripes) null else L.tileRows(L.vocab, e.weights.packed_rows);
-    const block = @max(L.rows, tile orelse 16);
     var off: usize = 0;
     while (off < s.len) {
         const bytes = try e.weights.take(id, off);
-        var j = Pool.matrix(L.h, tune.bytes, tune.mode, block, tile, bytes, e.inputs[0..n], &.{}, L.vocab);
+        var j = e.job(L.h, s, bytes, n, &.{});
         j.head = .{ .partial = partial, .first = off / (L.h / 256 * 132), .dump = e.dump };
         e.pool.run(j);
         e.weights.release(id);
         off += bytes.len;
     }
     for (partial[0..n], 0..) |*top, b| {
-        for (1..tune.cores.len) |slot| top.merge(&partial[slot * n + b]);
+        for (1..workers) |slot| top.merge(&partial[slot * n + b]);
         try top.sort();
     }
 }

@@ -177,14 +177,15 @@ pub fn main(init: std.process.Init) !void {
     const chat = !o.raw;
     const ids = try t.prompt(a, o.text.?, chat);
     if (ids.len + o.count - 1 > L.limit) return error.ContextExceeded;
+    const extra: usize = if (draft != null) Draft.size + (80 << 20) else 0;
+    const capacity = ids.len + o.count - 1;
     const ram = o.ram orelse blk: {
         const plan = host.memory(io);
-        if (o.verbose) std.debug.print("auto RAM  {d} MiB available  {d} MiB budget\n", .{ plan.available >> 20, plan.budget >> 20 });
-        break :blk plan.budget;
+        const budget = Engine.autoBudget(plan, capacity, extra);
+        if (o.verbose) std.debug.print("auto RAM  {d} MiB available  {d} MiB budget\n", .{ plan.available >> 20, budget >> 20 });
+        break :blk budget;
     };
-    const extra: usize = if (draft != null) Draft.size + (80 << 20) else 0;
     var e: Engine = undefined;
-    const capacity = ids.len + o.count - 1;
     const history = if (o.lookup > 1) try a.alloc(u32, capacity) else null;
     if (history) |h| @memcpy(h[0..ids.len], ids);
     try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, o.lookup), draft != null);
@@ -199,7 +200,7 @@ pub fn main(init: std.process.Init) !void {
     if (o.verbose) {
         const mapped = e.weights.mappedBytes();
         if (head.stripes() != L.striped) std.debug.print("use --repack to switch to the tuned {s} layout\n", .{&L.pack_magic});
-        std.debug.print("{s}  {d} workers  {d} B x {d} rows  {s} pack  {d} MiB mapped  {d} MiB buffers\n", .{ &head.revision, tune.cores.len, tune.bytes, L.rows, &head.magic, mapped >> 20, if (e.weights.cold < L.parts.len) @as(usize, tune.slab * 2) >> 20 else 0 });
+        std.debug.print("{s}  {d}/{d} workers (decode/prefill)  {d} B x {d} rows (decode)  {s} pack  {d} MiB mapped  {d} MiB buffers\n", .{ &head.revision, tune.decode.workers, tune.prompt.workers, tune.decode.bytes, L.rows, &head.magic, mapped >> 20, if (e.weights.cold < L.parts.len) @as(usize, tune.slab * 2) >> 20 else 0 });
         std.debug.print("prompt {d} tokens\n", .{ids.len});
         if (e.sampler.seed) |seed| std.debug.print("temperature 1.0  top-k 64  top-p 0.95  seed {d}\n", .{seed});
     }
@@ -272,6 +273,7 @@ test {
     _ = @import("q4.zig");
     _ = @import("pack.zig");
     _ = @import("weights.zig");
+    _ = @import("tune.zig");
 }
 
 test "lookup matches prior text, overlaps periods and bounds speculative width" {

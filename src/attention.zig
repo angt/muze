@@ -199,7 +199,7 @@ local: []Local,
 global: []Global,
 spill: ?Io.File = null,
 scratch: []Global = &.{},
-states: []Heads(tune.heads) = &.{},
+states: []Attention = &.{},
 spill_read: usize = 0,
 capacity: usize,
 io: Io,
@@ -222,7 +222,7 @@ pub fn init(a: std.mem.Allocator, io: Io, cap: usize, budget: usize) !Cache {
     };
     if (keep < cap) {
         cache.scratch = try a.alloc(Global, 1024);
-        cache.states = try a.alloc(Heads(tune.heads), @as(usize, @min(L.max_prefill, cap)) * (32 / tune.heads));
+        cache.states = try a.alloc(Attention, @min(L.max_prefill, cap));
         var random: u64 = undefined;
         io.random(std.mem.asBytes(&random));
         var buf: [48]u8 = undefined;
@@ -320,12 +320,18 @@ pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []
         }
     };
     Pool.tokens(c.pool, q.len, Batch{ .q = q, .k = k, .rope = if (local) rope else null }, Batch.run);
+    if (q.len < tune.cutoff) return c.attend(tune.decode, layer, pos, q, k, v, gate);
+    return c.attend(tune.prompt, layer, pos, q, k, v, gate);
+}
+
+fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+    const local = L.local(layer);
     const keep = c.global.len / 13;
-    if (!local and pos + q.len > keep) return c.spilled(layer, pos, q, k, v, gate);
+    if (!local and pos + q.len > keep) return c.spilled(phase, layer, pos, q, k, v, gate);
     if (!local) {
         const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
         for (memory[pos..], k, v) |*dst, *key, *value| dst.* = Global.init(key, value);
-        return sweep(tune.heads, tune.transpose, c.pool, Global, memory, pos, q, gate, &.{});
+        return sweep(phase.heads, phase.transpose, c.pool, Global, memory, pos, q, gate, &.{});
     }
 
     const size = c.local.len / 39;
@@ -340,33 +346,35 @@ pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []
                 y.* = bf(b);
             }
         }
-        sweep(tune.heads, tune.transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{});
+        sweep(phase.heads, phase.transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{});
     }
 }
 
 // Read the prefix once per block. All queries see the old history. Each
 // new entry contributes only to its own query and the queries after it.
-fn spilled(c: *Cache, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+fn spilled(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
     const keep = c.global.len / 13;
     const memory = c.global[(layer / 4) * keep ..][0..keep];
     const file = c.spill.?;
     const start = (layer / 4) * (c.capacity - keep) * @sizeOf(Global);
-    const states = c.states[0 .. q.len * (32 / tune.heads)];
+    // Both groupings use exactly one full set of 32 heads per query.
+    const states = std.mem.bytesAsSlice(Heads(phase.heads), std.mem.sliceAsBytes(c.states[0..q.len]));
+    std.debug.assert(states.len == q.len * (32 / phase.heads));
     @memset(states, .{});
     const prefix = memory[0..@min(keep, pos)];
-    if (prefix.len != 0) sweep(tune.heads, tune.transpose, c.pool, Global, prefix, prefix.len, q, &.{}, states);
+    if (prefix.len != 0) sweep(phase.heads, phase.transpose, c.pool, Global, prefix, prefix.len, q, &.{}, states);
     var off: usize = 0;
     const old = pos -| keep;
     while (off < old) {
         const chunk = c.scratch[0..@min(c.scratch.len, old - off)];
         try L.readAt(c.io, file, start + off * @sizeOf(Global), std.mem.sliceAsBytes(chunk));
         c.spill_read += chunk.len * @sizeOf(Global);
-        sweep(tune.heads, tune.transpose, c.pool, Global, chunk, chunk.len, q, &.{}, states);
+        sweep(phase.heads, phase.transpose, c.pool, Global, chunk, chunk.len, q, &.{}, states);
         off += chunk.len;
     }
     const fresh = c.scratch[0..q.len];
     for (fresh, k, v) |*g, *key, *value| g.* = Global.init(key, value);
-    sweep(tune.heads, tune.transpose, c.pool, Global, fresh, 0, q, gate, states);
+    sweep(phase.heads, phase.transpose, c.pool, Global, fresh, 0, q, gate, states);
     const resident = keep -| pos;
     if (resident != 0) @memcpy(memory[pos..], fresh[0..resident]);
     try file.writePositionalAll(c.io, std.mem.sliceAsBytes(fresh[resident..]), start + old * @sizeOf(Global));

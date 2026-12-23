@@ -66,16 +66,62 @@ const VM = extern struct {
     }
 };
 
-pub const Plan = struct { available: usize, budget: usize };
+pub const Plan = struct {
+    available: usize,
+    budget: usize,
+    file_limit: usize = 0,
 
-fn macPlan(stats: ?VM, total: usize, page: usize) Plan {
+    // Grow only a read-only mapping that eliminates all streaming. The
+    // KV and draft must still fit the original budget.
+    pub fn withWeights(p: Plan, fixed: usize, weights: usize) usize {
+        const full = fixed + weights;
+        if (fixed <= p.budget and full <= p.file_limit) return @max(full, p.budget);
+        return p.budget;
+    }
+};
+
+fn macPlan(stats: ?VM, total: usize, page: usize, normal: bool) Plan {
     const avail = if (stats) |v| v.available(total, page) else total * 2 / 3;
     const reserve = std.math.clamp(avail / 16, 512 << 20, 2 << 30);
-    return .{ .available = avail, .budget = avail -| reserve };
+    var plan = Plan{ .available = avail, .budget = avail -| reserve };
+    // A snapshot can miss room for file cache growth. Only try a larger
+    // mapping when at least half the working set fits the usual budget.
+    if (stats) |v| if (normal) {
+        const locked = (@as(usize, v.wired) + v.compressor) * page;
+        plan.file_limit = @min(total * 2 / 3, total -| locked -| reserve, 2 * plan.budget);
+    };
+    return plan;
+}
+
+test "Darwin can map the full M3 scan without raising the KV budget" {
+    const page = 16384;
+    const gib = 1 << 30;
+    const weights = 13_673_177_600;
+    const kv = 512 * (39 * 1024 + 13 * 320);
+    var vm = std.mem.zeroes(VM);
+    vm.wired = 3 * gib / page;
+    vm.compressor = 338812;
+    // Reproduce a cold cache and the observed 12,903,505,920-byte budget.
+    for ([_]u32{ 7800 * 64, 840072 }, [_]usize{ 7288 << 20, 12_903_505_920 }) |pages, old| {
+        vm.external = pages;
+        const plan = macPlan(vm, 24 * gib, page, true);
+        try std.testing.expectEqual(old, plan.budget);
+        try std.testing.expectEqual(weights + kv, plan.withWeights(kv, weights));
+        try std.testing.expectEqual(old, macPlan(vm, 24 * gib, page, false).withWeights(kv, weights));
+        try std.testing.expectEqual(old, plan.withWeights(old + 1, 1));
+    }
+    vm.external = 7800 * 64;
+    for ([_]usize{ 16, 24 }) |gb| {
+        if (gb == 24) vm.wired = 8 * gib / page;
+        const plan = macPlan(vm, gb * gib, page, true);
+        try std.testing.expectEqual(plan.budget, plan.withWeights(kv, weights));
+    }
 }
 
 pub fn memory(io: Io) Plan {
-    if (mac) return macPlan(VM.readHost(), sys("hw.memsize"), std.heap.pageSize());
+    // Darwin exports the dispatch flag NOTE_MEMORYSTATUS_PRESSURE_NORMAL (1).
+    // Missing sysctls return zero and retain the conservative plan.
+    if (mac) return macPlan(VM.readHost(), sys("hw.memsize"), std.heap.pageSize(), sys("kern.memorystatus_vm_pressure_level") == 1);
     const free = mem(io, "MemAvailable:");
     var buf: [64]u8 = undefined;
     const limit = number(read(io, "/sys/fs/cgroup/memory.max", &buf));
@@ -202,16 +248,16 @@ test "Darwin VM counts include speculative files once and honor low memory" {
         v.external = 9 * pages;
         v.purgeable = pages;
         v.inactive = 8 * pages;
-        const p = macPlan(v, 24 * gib, page);
+        const p = macPlan(v, 24 * gib, page, true);
         try std.testing.expectEqual(16 * gib, p.available);
         try std.testing.expectEqual(15 * gib, p.budget);
         v.wired = 6 * pages;
         v.compressor = 4 * pages;
-        try std.testing.expectEqual(14 * gib, macPlan(v, 24 * gib, page).available);
+        try std.testing.expectEqual(14 * gib, macPlan(v, 24 * gib, page, true).available);
         v = std.mem.zeroes(VM);
         v.inactive = 12 * pages;
         v.free = pages / 4;
-        try std.testing.expectEqual(0, macPlan(v, 24 * gib, page).budget);
-        try std.testing.expectEqual(15 * gib, macPlan(null, 24 * gib, page).budget);
+        try std.testing.expectEqual(0, macPlan(v, 24 * gib, page, true).budget);
+        try std.testing.expectEqual(15 * gib, macPlan(null, 24 * gib, page, true).budget);
     }
 }

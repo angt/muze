@@ -122,27 +122,48 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, block: 
 io: Io,
 threads: [host.max_workers - 1]std.Thread = undefined,
 running: u32 = 0,
+shared: u32 = 0,
+active: u32 = 0,
 jobs: []const Job = &.{},
-epoch: Counter align(128) = .init(0),
+epoch: [2]Counter align(128) = @splat(.init(0)),
 next: Counter align(128) = .init(0),
 pending: Counter align(128) = .init(0),
 
 pub fn start(p: *Pool, cores: []const u16) !void {
-    errdefer p.stop();
-    for (cores[1..], 1..) |id, slot| {
-        p.threads[p.running] = try std.Thread.spawn(.{}, worker, .{ p, id, slot });
-        p.running += 1;
-    }
+    try p.startSplit(cores, cores.len);
 }
 
-fn signal(p: *Pool) void {
-    _ = p.epoch.fetchAdd(1, .release);
-    p.io.futexWake(u32, &p.epoch.raw, p.running);
+// Both phases share the first group. Workers needed by only the larger
+// phase sleep on a separate epoch and never enter the smaller barrier.
+pub fn startSplit(p: *Pool, cores: []const u16, small: usize) !void {
+    std.debug.assert(small > 0 and small <= cores.len);
+    p.shared = @intCast(small - 1);
+    errdefer p.stop();
+    for (cores[1..], 1..) |id, slot| {
+        const epoch = &p.epoch[@intFromBool(slot >= small)];
+        p.threads[p.running] = try std.Thread.spawn(.{}, worker, .{ p, id, slot, epoch });
+        p.running += 1;
+    }
+    p.active = p.running;
+}
+
+pub fn use(p: *Pool, workers: usize) void {
+    std.debug.assert(workers == p.shared + 1 or workers == p.running + 1);
+    p.active = @intCast(workers - 1);
+}
+
+fn signal(p: *Pool, n: u32) void {
+    const common = @min(n, p.shared);
+    for (&p.epoch, [_]u32{ common, n - common }) |*epoch, count| {
+        if (count == 0) continue;
+        _ = epoch.fetchAdd(1, .release);
+        p.io.futexWake(u32, &epoch.raw, count);
+    }
 }
 
 pub fn stop(p: *Pool) void {
     p.jobs = &.{};
-    p.signal();
+    p.signal(p.running);
     for (p.threads[0..p.running]) |t| t.join();
 }
 
@@ -170,11 +191,11 @@ fn awaitChange(p: *Pool, c: *const Counter, was: u32) u32 {
     return c.load(.acquire);
 }
 
-fn worker(p: *Pool, id: u16, slot: usize) void {
+fn worker(p: *Pool, id: u16, slot: usize, epoch: *const Counter) void {
     host.place(id, false);
     var seq: u32 = 0;
     while (true) {
-        seq = p.awaitChange(&p.epoch, seq);
+        seq = p.awaitChange(epoch, seq);
         if (p.jobs.len == 0) return;
         p.work(slot);
         if (p.pending.fetchSub(1, .acq_rel) == 1) p.io.futexWake(u32, &p.pending.raw, 1);
@@ -184,7 +205,7 @@ fn worker(p: *Pool, id: u16, slot: usize) void {
 // The per-token transforms have disjoint outputs. Small batches stay on
 // the caller to avoid a barrier on the decode path.
 pub fn tokens(p: ?*Pool, n: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize) void) void {
-    if (p == null or n < 8 or p.?.running == 0) {
+    if (p == null or n < 8 or p.?.active == 0) {
         for (0..n) |i| f(ctx, i);
         return;
     }
@@ -204,15 +225,15 @@ pub fn run(p: *Pool, j: Job) void {
 // Independent projections sharing one input can use the same wake/barrier.
 pub fn runMany(p: *Pool, jobs: []const Job) void {
     std.debug.assert(jobs.len != 0);
-    if (p.running == 0 or (jobs.len == 1 and jobs[0].count == 1)) {
+    if (p.active == 0 or (jobs.len == 1 and jobs[0].count == 1)) {
         for (jobs) |*j| for (0..j.count) |i| j.execute(i, 0);
         return;
     }
     p.jobs = jobs;
     p.next.store(0, .monotonic);
-    p.pending.store(p.running, .monotonic);
-    p.signal();
-    var left = p.running;
+    p.pending.store(p.active, .monotonic);
+    p.signal(p.active);
+    var left = p.active;
     p.work(0);
     while (left != 0) left = p.awaitChange(&p.pending, left);
 }
@@ -243,4 +264,27 @@ test "a streamed up slab only gates its own rows including a short last job" {
         swiglu(expected[offset..][0..rows], up[offset..][0..rows]);
     }
     try std.testing.expectEqualSlices(f32, &expected, &gate);
+}
+
+test "phase switches leave the extra workers asleep and join them on stop" {
+    const Task = struct {
+        fn add(counts: *[37]u32, i: usize) void {
+            counts[i] += 1;
+        }
+    };
+    for ([_]usize{ 1, 2, 4 }) |small| {
+        var pool: Pool = .{ .io = std.testing.io };
+        try pool.startSplit(&@as([4]u16, @splat(host.any)), small);
+        defer pool.stop();
+        var counts: [37]u32 = @splat(0);
+        for (0..100) |_| {
+            pool.use(4);
+            tokens(&pool, counts.len, &counts, Task.add);
+            const epoch = pool.epoch[1].load(.acquire);
+            pool.use(small);
+            tokens(&pool, counts.len, &counts, Task.add);
+            try std.testing.expectEqual(epoch, pool.epoch[1].load(.acquire));
+        }
+        for (counts) |count| try std.testing.expectEqual(200, count);
+    }
 }

@@ -2,6 +2,7 @@
 // All speculative tokens, including the first mismatch, are scored by Muse.
 const std = @import("std");
 const Io = std.Io;
+const tune = @import("tune");
 const E = @import("engine.zig");
 const L = @import("layout.zig");
 const A = @import("attention.zig");
@@ -178,6 +179,7 @@ pub fn record(d: *Draft, e: *E, n: usize) void {
     var off: usize = 0;
     while (off < n) : (off += batch) {
         const len = @min(n - off, batch);
+        e.pool.use(tune.phase(len).workers);
         linear(e, &d.raw.fc, &d.raw.fc_codes, e.features[off..], e.temp, len);
         for (e.temp[0..len]) |*x| norm(x, &d.raw.hidden_norm);
         for (0..5) |l| d.keysForContext(e, l, len);
@@ -256,6 +258,7 @@ fn select(d: *Draft, sampler: Sampler, position: usize, top: []const Sampler.Ent
 pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {
     const n = ids.len;
     std.debug.assert(n >= 2 and n <= 16 and d.count == e.pos);
+    e.pool.use(tune.phase(n).workers);
     try e.weights.embed(ids[0], &e.x[0]);
     try e.weights.embed(201818, &e.x[1]);
     for (e.x[2..n]) |*x| x.* = e.x[1];

@@ -11,6 +11,7 @@ const q4 = @import("q4.zig");
 const Weights = @This();
 const begin = L.parts[1].start;
 const head = L.parts[L.last + 1];
+pub const scan_bytes = head.end() - begin;
 const slab = tune.slab;
 const Slot = struct {
     free: Io.Event = .is_set,
@@ -35,7 +36,7 @@ read_bytes: usize = 0,
 pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, budget: usize, draft: bool) !Weights {
     var w: Weights = .{ .io = io, .file = file, .packed_rows = packed_rows };
     errdefer w.deinit();
-    const hot = draft and budget >= head.len and budget < head.end() - begin;
+    const hot = draft and budget >= head.len and budget < scan_bytes;
     const prefix = if (hot) budget - head.len else budget;
     while (w.cold < L.parts.len and L.parts[w.cold].end() - begin <= prefix) w.cold += 1;
     if (w.cold < L.parts.len) {
@@ -92,7 +93,7 @@ pub fn embed(w: *Weights, id: u32, out: *[L.h]f32) !void {
 }
 
 pub fn start(w: *Weights, first: usize, logits: bool) !void {
-    const end: usize = if (!logits) L.last else if (w.vocab != null) L.last + 1 else L.parts.len;
+    const end: usize = if (!logits) L.base(L.layers - 1) + 5 else if (w.vocab != null) L.last + 1 else L.parts.len;
     if (@max(w.cold, first) >= end) return;
     w.index = 0;
     w.cancel.store(false, .release);

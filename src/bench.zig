@@ -2,6 +2,9 @@
 const std = @import("std");
 const Io = std.Io;
 const Engine = @import("engine.zig");
+const Weights = @import("weights.zig");
+const host = @import("host.zig");
+const mac = @import("builtin").os.tag == .macos;
 const L = @import("layout.zig");
 const tune = @import("tune");
 const Bench = @This();
@@ -108,8 +111,17 @@ const Stats = struct {
     }
 };
 
+// Darwin's ru_majflt counts process page-ins, including mmap reads that
+// never go through the streaming reader.
+fn pageIns() usize {
+    if (!mac) return 0;
+    var u: std.c.rusage = undefined;
+    if (std.c.getrusage(std.c.rusage.SELF, &u) != 0) return 0;
+    return @intCast(@max(0, u.majflt));
+}
+
 pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header) !void {
-    const ram = b.ram orelse @import("host.zig").memory(io).budget;
+    const plan = if (!mac and b.ram == null) host.memory(io) else null;
     const logits = try a.create([L.vocab]f32);
     const cpu = @import("builtin").cpu.model.name;
     var buf: [1024]u8 = undefined;
@@ -118,7 +130,7 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
     if (b.csv) {
         try w.writeAll("test,runs,ms,tok_s,sd_tok_s,workers,batch,mapped_bytes,streamed_bytes,kv_read_bytes,cpu,pack,rows,vector_bytes,budget_bytes,mode,heads,transpose\n");
     } else {
-        try w.print("Muse Glimmer 1.5 30B INT4   {s}   {d} workers   {s}\n\n", .{ cpu, tune.cores.len, &head.magic });
+        try w.print("Muse Glimmer 1.5 30B INT4   {s}   {d}/{d} workers (decode/prefill)   {s}\n\n", .{ cpu, tune.decode.workers, tune.prompt.workers, &head.magic });
         try w.writeAll("test        runs         ms       tok/s        sd    mapped MiB    stream MiB\n");
     }
     try w.flush();
@@ -132,10 +144,25 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
         const alloc = arena.allocator();
         const ids = try alloc.alloc(u32, case.count);
         tokens(ids);
+        const ram = b.ram orelse Engine.autoBudget(plan orelse host.memory(io), ids.len, 0);
         var e: Engine = undefined;
         try e.init(alloc, io, file, head, if (case.kind == .pp) ids.len else 1, ids.len, ram, 0, false);
         defer e.deinit();
-        try execute(&e, case.kind, if (case.kind == .pp) ids else ids[0..1], logits);
+        const cold = e.weights.cold < L.parts.len;
+        if (cold and b.ram == null and !b.csv) {
+            const need = std.mem.alignForward(usize, Weights.scan_bytes + Engine.kvBytes(ids.len), 1 << 20);
+            std.debug.print("{s}  streaming weights  auto budget {d} MiB  full mapping needs {d} MiB\n", .{ name, ram >> 20, need >> 20 });
+        }
+        const warm = if (case.kind == .pp) ids else ids[0..1];
+        const initial = pageIns();
+        try execute(&e, case.kind, warm, logits);
+        // A cold Darwin mapping is lazy even with .populate = true. Give
+        // decode one more untimed pass if the first one had to page it in.
+        if (mac and case.kind == .tg and !cold and pageIns() > initial) {
+            e.pos = 0;
+            try execute(&e, case.kind, warm, logits);
+        }
+        const ready = pageIns();
         var stats: Stats = .{};
         for (0..b.runs) |r| {
             if (tty) std.debug.print("{s}   run {d}/{d}         \r", .{ name, r + 1, b.runs });
@@ -146,18 +173,18 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
             try execute(&e, case.kind, ids, logits);
             stats.add(ids.len, start.untilNow(io, .awake).toNanoseconds());
         }
+        const faults = pageIns() -| ready;
+        if (faults != 0) std.debug.print("{s}  {d} page-ins during measured runs\n", .{ name, faults });
         const mapped = e.weights.mappedBytes();
         const streamed = e.weights.read_bytes;
         if (b.csv) {
-            const prompt = e.x.len >= tune.prompt_min;
-            const mode = if (!head.stripes()) "planar" else if (prompt) @tagName(tune.prompt_mode) else @tagName(tune.mode);
-            const rows: usize = if (prompt) tune.prompt_rows else L.rows;
-            const bytes: usize = if (prompt) tune.prompt_bytes else tune.bytes;
+            const phase = tune.phase(e.x.len);
+            const mode = if (head.stripes()) phase.mode else "planar";
             try w.print("{s},{d},{d:.3},{d:.6},{d:.6},{d},{d},{d},{d},{d},{s},{s},{d},{d},{d},{s},{d},{}\n", .{
-                name,           b.runs,      stats.ms,       stats.rate, stats.sd(),
-                tune.cores.len, e.x.len,     mapped,         streamed,   e.cache.spill_read,
-                cpu,            &head.magic, rows,           bytes,      ram,
-                mode,           tune.heads,  tune.transpose,
+                name,          b.runs,      stats.ms,        stats.rate,  stats.sd(),
+                phase.workers, e.x.len,     mapped,          streamed,    e.cache.spill_read,
+                cpu,           &head.magic, phase.rows,      phase.bytes, ram,
+                mode,          phase.heads, phase.transpose,
             });
         } else {
             try w.print("{s:<10} {d:5} {d:10.1} {d:11.2} {d:9.2} {d:13} {d:13}\n", .{ name, b.runs, stats.ms, stats.rate, stats.sd(), mapped >> 20, streamed >> 20 });
