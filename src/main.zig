@@ -1,0 +1,304 @@
+const std = @import("std");
+const Io = std.Io;
+const L = @import("layout.zig");
+const Tokenizer = @import("tokenizer.zig");
+const Engine = @import("engine.zig");
+const Bench = @import("bench.zig");
+const Draft = @import("draft.zig");
+const Sampler = @import("sampler.zig");
+const host = @import("host.zig");
+const tune = @import("tune");
+const hub = @import("hub.zig");
+const Str = []const u8;
+
+comptime {
+    const b = @import("builtin");
+    if (b.cpu.arch != .aarch64 and b.cpu.arch != .x86_64) @compileError("requires AArch64 or x86-64");
+    if (b.os.tag != .linux and b.os.tag != .macos) @compileError("requires Linux or macOS");
+}
+
+const usage =
+    \\muze [options] PROMPT
+    \\muze bench [pp512 tg128] [--runs N] [--csv] [--model FILE] [--ram MiB]
+    \\muze [--model FILE] --update | --repack
+    \\
+    \\  --model FILE  Local pack, created if absent (default muze.bin)
+    \\  --update      Check the Hub and atomically replace an older pack
+    \\  --repack      Convert an existing pack locally to the tuned layout
+    \\  --ram MiB     Budget for mapped weights and global KV (default auto)
+    \\  --draft N     Verify blocks of 2..16 tokens with DFlash-2 INT4
+    \\  --lookup N    Verify blocks of 2..16 tokens from repeated text
+    \\  -n N          Maximum continuation length (default 32)
+    \\  --seed N      Reproduce sampling (temperature 1, top-k 64, top-p 0.95)
+    \\  --greedy      Always take the highest score instead of sampling
+    \\  --chat        Single user message with direct assistant reply
+    \\  --verbose     Report the memory plan, seed and tokens on stderr
+    \\  --logits FILE Save first next-token scores as little-endian f32
+    \\
+;
+
+const Options = struct {
+    file: Str = "muze.bin",
+    update: bool = false,
+    repack: bool = false,
+    ram: ?usize = null,
+    count: usize = 32,
+    width: usize = 1,
+    lookup: usize = 1,
+    seed: ?u64 = null,
+    greedy: bool = false,
+    chat: bool = false,
+    verbose: bool = false,
+    logits: ?Str = null,
+    text: ?Str = null,
+
+    fn parse(args: []const [:0]const u8) !Options {
+        var o: Options = .{};
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--")) {
+                i += 1;
+                break;
+            }
+            if (!std.mem.startsWith(u8, arg, "-")) break;
+            const Opt = enum { @"--chat", @"--verbose", @"--update", @"--repack", @"--model", @"--logits", @"--ram", @"--draft", @"--lookup", @"--seed", @"--greedy", @"-n" };
+            switch (std.meta.stringToEnum(Opt, arg) orelse return error.UnknownOption) {
+                .@"--greedy" => o.greedy = true,
+                .@"--chat" => o.chat = true,
+                .@"--verbose" => o.verbose = true,
+                .@"--update" => o.update = true,
+                .@"--repack" => o.repack = true,
+                else => |key| {
+                    i += 1;
+                    if (i == args.len) return error.MissingValue;
+                    const value = args[i];
+                    switch (key) {
+                        .@"--model" => o.file = value,
+                        .@"--logits" => o.logits = value,
+                        .@"--seed" => o.seed = try std.fmt.parseInt(u64, value, 10),
+                        .@"--ram" => o.ram = @as(usize, try std.fmt.parseInt(u32, value, 10)) << 20,
+                        .@"-n" => o.count = try std.fmt.parseInt(u32, value, 10),
+                        .@"--draft", .@"--lookup" => {
+                            const width = try std.fmt.parseInt(u8, value, 10);
+                            if (width < 2 or width > 16) return error.BadBlockSize;
+                            if (key == .@"--draft") o.width = width else o.lookup = width;
+                        },
+                        else => unreachable,
+                    }
+                },
+            }
+        }
+        if (args.len > i + 1) return error.ExpectedOnePrompt;
+        if (i < args.len) o.text = args[i];
+        if (o.text == null and !o.update and !o.repack) return error.MissingPrompt;
+        if (o.count == 0 or o.count > L.limit) return error.BadTokenCount;
+        if (o.greedy and o.seed != null) return error.ConflictingSamplingOptions;
+        return o;
+    }
+};
+
+// Find the longest recent suffix, preferring the latest match. The
+// search and extension are bounded even for a million-token prompt.
+// block[0] is the last committed token. Overlap allows periodic text.
+fn lookup(history: []const u32, block: []u32) usize {
+    if (block.len < 2 or history.len < 3) return 1;
+    const end = history.len;
+    const limit = @min(16, end - 1);
+    var best: usize = 1;
+    var period: usize = 0;
+    for (1..@min(end - 1, 16385)) |gap| {
+        if (history[end - 1 - gap] != block[0]) continue;
+        var len: usize = 1;
+        while (len < limit and gap + len < end and history[end - gap - len - 1] == history[end - len - 1]) len += 1;
+        if (len <= best) continue;
+        best = len;
+        period = gap;
+        if (best == limit) break;
+    }
+    if (period == 0) return 1;
+    const count = @min(block.len, 1 + best * 2);
+    for (block[1..count], 0..) |*id, i| id.* = history[end - period + i % period];
+    return count;
+}
+
+fn current(io: Io, path: Str) !?L.Header {
+    const f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer f.close(io);
+    return try L.Header.read(io, f);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len == 1 or std.mem.eql(u8, args[1], "--help")) return Io.File.stdout().writeStreamingAll(io, usage);
+    const bench = if (std.mem.eql(u8, args[1], "bench")) blk: {
+        if (args.len == 3 and std.mem.eql(u8, args[2], "--help")) return Io.File.stdout().writeStreamingAll(io, Bench.usage);
+        break :blk Bench.parse(a, args[2..]) catch |err| {
+            std.debug.print("{s}", .{Bench.usage});
+            return err;
+        };
+    } else null;
+    const o = if (bench) |b| Options{ .file = b.model, .ram = b.ram } else Options.parse(args) catch |err| {
+        std.debug.print("{s}", .{usage});
+        return err;
+    };
+    const old = current(io, o.file) catch |err| switch (err) {
+        error.IncompatiblePack => if (o.update) null else return err,
+        else => return err,
+    };
+    if (old == null and o.repack and !o.update) return error.FileNotFound;
+    if (old == null or o.update) try hub.update(init, o.file, old);
+    if (o.repack) try @import("pack.zig").repack(io, o.file);
+    if (o.repack and !o.update and o.text == null) return;
+    var draft: ?Draft = null;
+    if (o.width > 1) {
+        const path = try std.fmt.allocPrint(a, "{s}.assistant", .{o.file});
+        const df = try hub.assistant(init, path);
+        defer df.close(io);
+        draft = try Draft.init(a, io, df);
+    }
+    defer if (draft) |*d| d.map.destroy(io);
+    if (o.text == null and bench == null) return;
+    const file = try Io.Dir.cwd().openFile(io, o.file, .{});
+    defer file.close(io);
+    const head = try L.Header.read(io, file);
+    if (bench) |b| return b.run(a, io, file, head);
+    const t = blk: {
+        const bytes = try std.heap.page_allocator.alloc(u8, head.tokenizer_len);
+        defer std.heap.page_allocator.free(bytes);
+        try L.readAt(io, file, L.tok_start, bytes);
+        break :blk try Tokenizer.init(a, bytes);
+    };
+    const ids = try t.prompt(a, o.text.?, o.chat);
+    if (ids.len + o.count - 1 > L.limit) return error.ContextExceeded;
+    const ram = o.ram orelse blk: {
+        const plan = host.memory(io);
+        if (o.verbose) std.debug.print("auto RAM  {d} MiB available  {d} MiB budget\n", .{ plan.available >> 20, plan.budget >> 20 });
+        break :blk plan.budget;
+    };
+    const extra: usize = if (draft != null) Draft.size + (80 << 20) else 0;
+    var e: Engine = undefined;
+    const capacity = ids.len + o.count - 1;
+    const history = if (o.lookup > 1) try a.alloc(u32, capacity) else null;
+    if (history) |h| @memcpy(h[0..ids.len], ids);
+    try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, o.lookup), draft != null);
+    defer e.deinit();
+    if (!o.greedy) e.sampler.seed = o.seed orelse blk: {
+        var seed: u64 = undefined;
+        io.random(std.mem.asBytes(&seed));
+        break :blk seed;
+    };
+    if (o.logits != null) e.dump = try std.heap.page_allocator.alloc(f32, L.vocab);
+    defer if (e.dump) |buffer| std.heap.page_allocator.free(buffer);
+    if (o.verbose) {
+        const mapped = e.weights.mappedBytes();
+        if (head.stripes() != L.striped) std.debug.print("use --repack to switch to the tuned {s} layout\n", .{&L.pack_magic});
+        std.debug.print("{s}  {d} workers  {d} B x {d} rows  {s} pack  {d} MiB mapped  {d} MiB buffers\n", .{ &head.revision, tune.cores.len, tune.bytes, L.rows, &head.magic, mapped >> 20, if (e.weights.cold < L.parts.len) @as(usize, tune.slab * 2) >> 20 else 0 });
+        std.debug.print("prompt {d} tokens\n", .{ids.len});
+        if (e.sampler.seed) |seed| std.debug.print("temperature 1.0  top-k 64  top-p 0.95  seed {d}\n", .{seed});
+    }
+    while (e.pos < ids.len) {
+        const end = @min(ids.len, e.pos + e.x.len);
+        const block = ids[e.pos..end];
+        try e.forward(block, if (end == ids.len) .{ .rank = 1 } else .none);
+        if (draft) |*d| d.record(&e, block.len);
+    }
+    if (o.logits) |path| {
+        const out = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+        defer out.close(io);
+        const scores = e.dump.?;
+        for (scores) |*score| score.* = Sampler.cap(score.*);
+        try out.writeStreamingAll(io, std.mem.sliceAsBytes(scores));
+        std.heap.page_allocator.free(scores);
+        e.dump = null;
+    }
+    var block: [16]u32 = undefined;
+    var n: usize = 0;
+    var proposed: usize = 0;
+    var accepted: usize = 0;
+    var available: usize = 1;
+    outer: while (true) {
+        for (0..available) |i| {
+            const selected = e.sampler.pick(n, e.row(i));
+            const id = selected.id;
+            const matched = i + 1 < available and id == block[i + 1];
+            accepted += @intFromBool(matched);
+            if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
+            if (id == Tokenizer.eot or id == Tokenizer.eos or (o.chat and id == 200007)) break :outer;
+            try Io.File.stdout().writeStreamingAll(io, t.pieces[id]);
+            n += 1;
+            if (n == o.count) break :outer;
+            if (history) |h| h[ids.len + n - 1] = id;
+            if (!matched) {
+                if (e.pos > ids.len) {
+                    e.pos -= available - (i + 1);
+                    if (draft) |*d| d.record(&e, i + 1);
+                }
+                block[0] = id;
+                break;
+            }
+        }
+        const left = o.count - n;
+        available = if (history) |h| lookup(h[0 .. ids.len + n], block[0..@min(o.lookup, left)]) else 1;
+        if (available == 1 and left > 1 and draft != null) {
+            available = @min(o.width, left);
+            try draft.?.propose(&e, block[0..available], n);
+        }
+        proposed += available - 1;
+        try e.forward(block[0..available], .{ .rank = available });
+    }
+    try Io.File.stdout().writeStreamingAll(io, "\n");
+    if (o.verbose) {
+        if (e.weights.read_bytes != 0) std.debug.print("streamed {d} MiB\n", .{e.weights.read_bytes >> 20});
+        if (proposed != 0) std.debug.print("draft accepted {d}/{d}\n", .{ accepted, proposed });
+        if (e.cache.spill != null) std.debug.print("KV read {d} bytes\n", .{e.cache.spill_read});
+    }
+}
+
+test {
+    _ = Bench;
+    _ = Tokenizer;
+    _ = L;
+    _ = Engine;
+    _ = host;
+    _ = Draft;
+    _ = Sampler;
+    _ = @import("attention.zig");
+    _ = @import("q4.zig");
+    _ = @import("pack.zig");
+    _ = @import("weights.zig");
+}
+
+test "lookup matches prior text, overlaps periods and bounds speculative width" {
+    var b: [16]u32 = undefined;
+    b[0] = 2;
+    try std.testing.expectEqual(1, lookup(&.{ 1, 2 }, &b));
+    try std.testing.expectEqual(1, lookup(&.{ 1, 2, 0, 2 }, &b));
+    try std.testing.expectEqual(4, lookup(&.{ 1, 2, 3, 4, 5, 1, 2 }, b[0..4]));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 3, 4, 5 }, b[0..4]);
+    try std.testing.expectEqual(7, lookup(&.{ 1, 2, 1, 2, 1, 2 }, b[0..7]));
+    try std.testing.expectEqualSlices(u32, &.{ 2, 1, 2, 1, 2, 1, 2 }, b[0..7]);
+    try std.testing.expectEqual(1, lookup(&.{ 2, 2, 2 }, b[0..1]));
+    try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--lookup", "17", "x" }));
+}
+
+test "CLI separates prompts and tuning from runtime flags" {
+    const o = try Options.parse(&.{ "muze", "--ram", "0", "--draft", "4", "--", "-2" });
+    try std.testing.expectEqualStrings("-2", o.text.?);
+    try std.testing.expectEqual(@as(usize, 0), o.ram.?);
+    try std.testing.expectEqual(@as(usize, 4), o.width);
+    try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--draft", "17", "x" }));
+    try std.testing.expectError(error.MissingPrompt, Options.parse(&.{ "muze", "--verbose" }));
+}
+
+test "sampling defaults and seed parsing" {
+    const o = try Options.parse(&.{ "muze", "text" });
+    try std.testing.expect(!o.greedy and o.seed == null);
+    try std.testing.expectEqual(@as(?u64, 0), (try Options.parse(&.{ "muze", "--seed", "0", "text" })).seed);
+    try std.testing.expectError(error.ConflictingSamplingOptions, Options.parse(&.{ "muze", "--greedy", "--seed", "123", "text" }));
+}

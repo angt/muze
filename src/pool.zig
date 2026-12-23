@@ -1,0 +1,220 @@
+const std = @import("std");
+const Io = std.Io;
+const host = @import("host.zig");
+const q4 = @import("q4.zig");
+const Top = @import("sampler.zig").Top;
+const Pool = @This();
+const Counter = std.atomic.Value(u32);
+const Kernel = *const fn (*const Job, usize) void;
+
+pub const Job = struct {
+    data: []const u8,
+    block: usize = 0,
+    packed_rows: usize = 0,
+    x: []const q4.Input = &.{},
+    vectors: []const f32 = &.{},
+    scales: []const f16 = &.{},
+    offsets: []const f16 = &.{},
+    out: []f32,
+    stride: usize,
+    count: usize,
+    kernel: Kernel,
+    up: ?*const Job = null,
+    gate: ?[]f32 = null,
+    head: ?struct { partial: []Top, first: usize, dump: ?[]f32 } = null,
+
+    noinline fn rank(j: *const Job, i: usize, slot: usize) void {
+        const head = j.head.?;
+        const bytes = 6656 / 256 * 132;
+        const offset = i * j.block;
+        const rows = @min(j.block, j.data.len / bytes - offset);
+        var scratch: [16 * 128]f32 = undefined;
+        var tile = j.*;
+        tile.data = j.data[offset * bytes ..][0 .. rows * bytes];
+        tile.out = &scratch;
+        tile.stride = j.block;
+        tile.kernel(&tile, 0);
+        const first = head.first + offset;
+        if (head.dump) |dump| @memcpy(dump[first..][0..rows], scratch[0..rows]);
+        for (0..j.x.len) |b| {
+            const top = &head.partial[slot * j.x.len + b];
+            top.feed(first, scratch[b * j.block ..][0..rows]);
+        }
+    }
+
+    fn execute(j: *const Job, i: usize, slot: usize) void {
+        if (j.head != null) return j.rank(i, slot);
+        j.kernel(j, i);
+        // A mapped pair computes both tiles. A streamed up projection
+        // consumes the gate computed earlier in the same pass.
+        if (j.up) |up| up.kernel(up, i) else if (j.gate == null) return;
+        const gate = j.gate orelse j.out;
+        const values = if (j.up) |up| up.out else j.out;
+        const first = i * j.block;
+        const rows = j.data.len / (6656 / 256 * 132);
+        const len = @min(rows - first, j.block);
+        for (0..j.x.len) |b| {
+            const off = b * j.stride + first;
+            swiglu(gate[off..][0..len], values[off..][0..len]);
+        }
+    }
+};
+
+pub fn swiglu(gate: []f32, up: []const f32) void {
+    for (gate, up) |*g, u| g.* = g.* / (1 + @exp(-g.*)) * u;
+}
+
+pub const Mode = enum(u8) { planar, stripe2, stripe4, half4, stripe8, _ };
+
+// row_tile describes the planar Q1 file. Q2 always uses 16-row stripes.
+pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
+    const reuse = switch (mode) {
+        .stripe2 => 2,
+        .stripe8 => 8,
+        .stripe4, .half4, .planar => 4,
+        _ => unreachable,
+    };
+    const row_bytes = k / 256 * 132;
+    const kernel = struct {
+        fn run(j: *const Job, i: usize) void {
+            var first = i * j.block;
+            const end = @min(first + j.block, j.data.len / row_bytes);
+            while (first < end) {
+                const panel = q4.Panel(k).view(j.data, j.packed_rows, first, end);
+                var b: usize = 0;
+                inline for (.{ 4, 2, 1 }) |batch| {
+                    while (b + batch <= j.x.len) : (b += batch)
+                        panel.mul(n, batch, j.x[b..], j.out[b * j.stride + first ..], j.stride);
+                }
+                first += panel.codes.len;
+            }
+        }
+        fn stripes(j: *const Job, i: usize) void {
+            const first = i * j.block;
+            const end = @min(first + j.block, j.data.len / row_bytes);
+            const groups = std.mem.bytesAsSlice(q4.Stripe, @as([]align(2) const u8, @alignCast(j.data)));
+            var row = first;
+            while (row < end) : (row += 16) {
+                const stripe = groups[row / 16 * (k / 256) ..][0 .. k / 256];
+                var b: usize = 0;
+                inline for (.{ 8, 4, 2, 1 }) |batch| {
+                    if (batch > reuse) continue;
+                    while (b + batch <= j.x.len) : (b += batch)
+                        q4.Stripe.mul(stripe, n, batch, if (mode == .half4 and batch == 4) 8 else 16, j.x[b..], j.out[b * j.stride + row ..], j.stride);
+                }
+            }
+        }
+    };
+    std.debug.assert(row_tile != null or block % 16 == 0);
+    return .{ .data = data, .count = std.math.divCeil(usize, data.len / row_bytes, block) catch unreachable, .block = block, .packed_rows = row_tile orelse 0, .x = x, .stride = stride, .out = out, .kernel = if (row_tile != null) kernel.run else kernel.stripes };
+}
+
+io: Io,
+threads: [host.max_workers - 1]std.Thread = undefined,
+running: u32 = 0,
+jobs: []const Job = &.{},
+epoch: Counter align(128) = .init(0),
+next: Counter align(128) = .init(0),
+pending: Counter align(128) = .init(0),
+
+pub fn start(p: *Pool, cores: []const u16) !void {
+    errdefer p.stop();
+    for (cores[1..], 1..) |id, slot| {
+        p.threads[p.running] = try std.Thread.spawn(.{}, worker, .{ p, id, slot });
+        p.running += 1;
+    }
+}
+
+fn signal(p: *Pool) void {
+    _ = p.epoch.fetchAdd(1, .release);
+    p.io.futexWake(u32, &p.epoch.raw, p.running);
+}
+
+pub fn stop(p: *Pool) void {
+    p.jobs = &.{};
+    p.signal();
+    for (p.threads[0..p.running]) |t| t.join();
+}
+
+fn work(p: *Pool, slot: usize) void {
+    work_loop: while (true) {
+        var i: usize = p.next.fetchAdd(1, .monotonic);
+        for (p.jobs) |*j| {
+            if (i < j.count) {
+                j.execute(i, slot);
+                continue :work_loop;
+            }
+            i -= j.count;
+        }
+        return;
+    }
+}
+
+fn awaitChange(p: *Pool, c: *const Counter, was: u32) u32 {
+    for (0..128) |_| {
+        const v = c.load(.acquire);
+        if (v != was) return v;
+        std.atomic.spinLoopHint();
+    }
+    while (c.load(.acquire) == was) p.io.futexWaitUncancelable(u32, &c.raw, was);
+    return c.load(.acquire);
+}
+
+fn worker(p: *Pool, id: u16, slot: usize) void {
+    host.place(id, false);
+    var seq: u32 = 0;
+    while (true) {
+        seq = p.awaitChange(&p.epoch, seq);
+        if (p.jobs.len == 0) return;
+        p.work(slot);
+        if (p.pending.fetchSub(1, .acq_rel) == 1) p.io.futexWake(u32, &p.pending.raw, 1);
+    }
+}
+
+pub fn run(p: *Pool, j: Job) void {
+    p.runMany(&.{j});
+}
+
+// Independent projections sharing one input can use the same wake/barrier.
+pub fn runMany(p: *Pool, jobs: []const Job) void {
+    std.debug.assert(jobs.len != 0);
+    if (p.running == 0 or (jobs.len == 1 and jobs[0].count == 1)) {
+        for (jobs) |*j| for (0..j.count) |i| j.execute(i, 0);
+        return;
+    }
+    p.jobs = jobs;
+    p.next.store(0, .monotonic);
+    p.pending.store(p.running, .monotonic);
+    p.signal();
+    var left = p.running;
+    p.work(0);
+    while (left != 0) left = p.awaitChange(&p.pending, left);
+}
+
+test "a streamed up slab only gates its own rows including a short last job" {
+    const rows = 48;
+    const stride = 128;
+    const a = std.testing.allocator;
+    const data = try a.alignedAlloc(u8, .@"64", rows * (6656 / 256 * 132));
+    defer a.free(data);
+    @memset(data, 1);
+    const x = try a.alloc(q4.Input, 2);
+    defer a.free(x);
+    for (x) |*v| {
+        v.q = @splat(1);
+        v.sums = @splat(256);
+        v.scale = 0.25;
+    }
+    var gate: [stride * 2]f32 = @splat(2);
+    var up: [stride * 2]f32 = @splat(0);
+    var task = matrix(6656, q4.width, .stripe2, 32, null, data, x, up[16..], stride);
+    task.gate = gate[16..];
+    var p: Pool = .{ .io = std.testing.io };
+    p.run(task);
+    var expected: [stride * 2]f32 = @splat(2);
+    for (0..2) |b| {
+        const offset = b * stride + 16;
+        swiglu(expected[offset..][0..rows], up[offset..][0..rows]);
+    }
+    try std.testing.expectEqualSlices(f32, &expected, &gate);
+}

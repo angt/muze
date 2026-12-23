@@ -1,0 +1,301 @@
+// Fractional Q4, group 256. The two nibbles address columns j and j+128.
+// This keeps both activation loads contiguous even without a byte shuffle.
+const std = @import("std");
+const cpu = @import("builtin").cpu;
+
+pub const Param = extern struct { scale: f16, offset: f16 };
+pub const Code = [128]u8;
+pub const max_k = 19968;
+const Vec = @Vector(16, f32);
+pub const Input = struct {
+    q: [max_k]i8 align(64),
+    sums: [max_k / 256]f32,
+    scale: f32,
+
+    pub fn quantize(self: *Input, x: []const f32) void {
+        std.debug.assert(x.len % 256 == 0 and x.len <= max_k);
+        var peak: Vec = @splat(0);
+        for (0..x.len / 16) |i| {
+            const v: Vec = x[i * 16 ..][0..16].*;
+            peak = @max(peak, @abs(v));
+        }
+        self.fromPeak(x, @reduce(.Max, peak));
+    }
+
+    pub fn fromPeak(self: *Input, x: []const f32, peak: f32) void {
+        const I = @Vector(16, i32);
+        self.scale = half(@max(0x1p-24, peak / 127));
+        const scale: Vec = @splat(self.scale);
+        // All codes are small enough to round in the same FP32 binade.
+        // The low mantissa bits then give the signed, ties-to-even result.
+        const bias: Vec = @splat(0x1.8p23);
+        for (0..x.len / 256) |g| {
+            var sum: I = @splat(0);
+            for (0..16) |j| {
+                const i = g * 256 + j * 16;
+                const v: Vec = x[i..][0..16].*;
+                const rounded = @as(I, @bitCast(v / scale + bias)) - @as(I, @bitCast(bias));
+                const code = @max(@as(I, @splat(-127)), @min(@as(I, @splat(127)), rounded));
+                self.q[i..][0..16].* = @as(@Vector(16, i8), @intCast(code));
+                sum += code;
+            }
+            self.sums[g] = @floatFromInt(@reduce(.Add, sum));
+        }
+    }
+};
+
+pub fn half(x: f32) f32 {
+    return @as(f16, @floatCast(x));
+}
+
+// The round-to-nearest-even addition is exact for our small bounded codes.
+pub fn rne(x: f32) f32 {
+    @setFloatMode(.strict);
+    const bias = std.math.copysign(@as(f32, 0x1.8p23), x);
+    return (x + bias) - bias;
+}
+
+pub fn pack(src: *const Code) Code {
+    var dst: Code = undefined;
+    for (0..64) |j| {
+        const a = src[j];
+        const b = src[j + 64];
+        dst[2 * j] = (a & 15) | (b << 4);
+        dst[2 * j + 1] = (a >> 4) | (b & 0xf0);
+    }
+    return dst;
+}
+
+pub fn unpack(dst: *[256]f32, codes: *const Code, p: Param) void {
+    for (codes, 0..) |v, j| {
+        dst[j] = (@as(f32, @floatFromInt(v & 15)) + p.offset) * p.scale;
+        dst[j + 128] = (@as(f32, @floatFromInt(v >> 4)) + p.offset) * p.scale;
+    }
+}
+
+pub const wide = cpu.arch == .x86_64 and cpu.has(.x86, .avx512vnni) and cpu.has(.x86, .avx512bw);
+const vnni256 = cpu.arch == .x86_64 and (cpu.has(.x86, .avxvnni) or (wide and cpu.has(.x86, .avx512vl)));
+pub const width = if (wide) 64 else if (cpu.arch == .x86_64 and cpu.has(.x86, .avx2)) 32 else 16;
+
+// Fixed-width dot products for Zig's LLVM backend. These names are compiler
+// intrinsics. No external object or runtime implementation is involved.
+extern fn @"llvm.aarch64.neon.sdot.v4i32.v16i8"(@Vector(4, i32), @Vector(16, i8), @Vector(16, i8)) @Vector(4, i32);
+extern fn @"llvm.x86.avx512.vpdpbusd.256"(@Vector(8, i32), @Vector(32, u8), @Vector(32, i8)) @Vector(8, i32);
+extern fn @"llvm.x86.avx512.vpdpbusd.512"(@Vector(16, i32), @Vector(64, u8), @Vector(64, i8)) @Vector(16, i32);
+extern fn @"llvm.x86.avx2.pmadd.ub.sw"(@Vector(32, u8), @Vector(32, i8)) @Vector(16, i16);
+extern fn @"llvm.x86.avx2.pmadd.wd"(@Vector(16, i16), @Vector(16, i16)) @Vector(8, i32);
+
+inline fn madd(comptime n: usize, acc: @Vector(n / 4, i32), a: @Vector(n, u8), b: @Vector(n, i8)) @Vector(n / 4, i32) {
+    if (comptime n == 64 and wide) return @"llvm.x86.avx512.vpdpbusd.512"(acc, a, b);
+    if (comptime n == 32 and vnni256) return @"llvm.x86.avx512.vpdpbusd.256"(acc, a, b);
+    if (comptime cpu.arch == .aarch64 and cpu.has(.aarch64, .dotprod))
+        return @"llvm.aarch64.neon.sdot.v4i32.v16i8"(acc, @bitCast(a), b);
+    if (comptime n == 32 and cpu.arch == .x86_64 and cpu.has(.x86, .avx2)) {
+        const pairs = @"llvm.x86.avx2.pmadd.ub.sw"(a, b);
+        return acc + @"llvm.x86.avx2.pmadd.wd"(pairs, @splat(1));
+    }
+    const prod = @as(@Vector(n, i16), a) * @as(@Vector(n, i16), b);
+    const pairs: @Vector(n / 2, i32) = @bitCast(prod);
+    const partial = (pairs >> @splat(16)) + ((pairs << @splat(16)) >> @splat(16));
+    const halves = std.simd.deinterlace(2, partial);
+    return acc + halves[0] + halves[1];
+}
+
+pub inline fn dot(comptime n: usize, code: *const Code, x: *const [256]i8) i32 {
+    const V = @Vector(n / 4, i32);
+    var lo: V = @splat(0);
+    var hi: V = @splat(0);
+    inline for (0..128 / n) |j| {
+        const i = j * n;
+        const w: @Vector(n, u8) = code[i..][0..n].*;
+        lo = madd(n, lo, w & @as(@Vector(n, u8), @splat(15)), x[i..][0..n].*);
+        hi = madd(n, hi, w >> @splat(4), x[i + 128 ..][0..n].*);
+    }
+    return @reduce(.Add, lo + hi);
+}
+
+// Q2. A group covers 16 output rows. Each word of four codes multiplies
+// the same four activations, leaving one exact integer dot per SIMD lane.
+pub const Stripe = extern struct {
+    codes: [32][64]u8,
+    scale: [16]f16,
+    offset: [16]f16,
+
+    pub fn put(s: *Stripe, lane: usize, code: *const Code, p: Param) void {
+        for (&s.codes, 0..) |*word, j| word[lane * 4 ..][0..4].* = code[j * 4 ..][0..4].*;
+        s.scale[lane] = p.scale;
+        s.offset[lane] = p.offset;
+    }
+
+    pub fn get(s: *const Stripe, lane: usize, code: *Code, p: *Param) void {
+        for (&s.codes, 0..) |*word, j| code[j * 4 ..][0..4].* = word[lane * 4 ..][0..4].*;
+        p.* = .{ .scale = s.scale[lane], .offset = s.offset[lane] };
+    }
+
+    inline fn wordDot(comptime n: usize, acc: @Vector(n / 4, i32), w: @Vector(n, u8), x: *const [16]i8, comptime lane: usize) @Vector(n / 4, i32) {
+        const I = @Vector(n / 4, i32);
+        const words: @Vector(4, i32) = @bitCast(@as(@Vector(16, i8), x.*));
+        return madd(n, acc, w, @bitCast(@as(I, @splat(words[lane]))));
+    }
+
+    pub fn mul(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, x: []const Input, out: []f32, stride: usize) void {
+        @setEvalBranchQuota(8192);
+        inline for (0..16 / rows) |part| panel(groups, n, batch, rows, part * rows, x, out, stride);
+    }
+
+    inline fn panel(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime rows: usize, comptime start: usize, x: []const Input, out: []f32, stride: usize) void {
+        const blocks = rows * 4 / n;
+        const lanes = n / 4;
+        const I = @Vector(lanes, i32);
+        const V = @Vector(lanes, f32);
+        const W = @Vector(n, u8);
+        const chains = if (batch * blocks == 1) 4 else if (batch * blocks <= 4) 2 else 1;
+        var sums: [batch][blocks]V = @splat(@splat(@splat(0)));
+        for (groups, 0..) |*group, g| {
+            var a: [batch][blocks][chains]I = @splat(@splat(@splat(@splat(0))));
+            for (0..8) |i| {
+                inline for (0..4) |j| {
+                    inline for (0..blocks) |z| {
+                        const w: W = group.codes[4 * i + j][start * 4 + z * n ..][0..n].*;
+                        const lo = w & @as(W, @splat(15));
+                        const hi = w >> @splat(4);
+                        inline for (0..batch) |b| {
+                            const q = x[b].q[g * 256 + i * 16 ..];
+                            const l = &a[b][z][2 * j % chains];
+                            const h = &a[b][z][(2 * j + 1) % chains];
+                            l.* = wordDot(n, l.*, lo, q[0..16], j);
+                            h.* = wordDot(n, h.*, hi, q[128..144], j);
+                        }
+                    }
+                }
+            }
+            inline for (0..blocks) |z| {
+                const scale: V = @floatCast(@as(@Vector(lanes, f16), group.scale[start + z * lanes ..][0..lanes].*));
+                const offset: V = @floatCast(@as(@Vector(lanes, f16), group.offset[start + z * lanes ..][0..lanes].*));
+                inline for (0..batch) |b| {
+                    var s = a[b][z][0];
+                    inline for (1..chains) |j| s += a[b][z][j];
+                    const corrected = @mulAdd(V, offset, @splat(x[b].sums[g]), @floatFromInt(s));
+                    sums[b][z] = @mulAdd(V, corrected, scale, sums[b][z]);
+                }
+            }
+        }
+        inline for (0..batch) |b| {
+            inline for (0..blocks) |z| out[b * stride + start + z * lanes ..][0..lanes].* = sums[b][z] * @as(V, @splat(x[b].scale));
+        }
+    }
+};
+
+// The file tile holds a code plane followed by its per-group FP16 pairs.
+// A job may cover part of a tile or several tiles after retuning the host.
+pub fn Panel(comptime k: usize) type {
+    return struct {
+        codes: []const [k / 256]Code,
+        params: []const [k / 256]Param,
+
+        pub fn view(data: []const u8, rows: usize, first: usize, end: usize) @This() {
+            const base = first & ~(rows - 1);
+            const bytes = data[base * (k / 256 * 132) ..][0 .. rows * (k / 256 * 132)];
+            const split = rows * (k / 256 * 128);
+            const codes = std.mem.bytesAsSlice([k / 256]Code, bytes[0..split]);
+            const params = std.mem.bytesAsSlice([k / 256]Param, @as([]align(2) const u8, @alignCast(bytes[split..])));
+            const a = first - base;
+            const b = @min(rows, end - base);
+            return .{ .codes = codes[a..b], .params = params[a..b] };
+        }
+
+        pub fn mul(t: @This(), comptime n: usize, comptime batch: usize, x: []const Input, out: []f32, stride: usize) void {
+            for (t.codes, t.params, 0..) |*codes, *params, i| {
+                var sums: [batch]f32 = @splat(0);
+                for (codes, params, 0..) |*code, p, g| {
+                    inline for (0..batch) |b| {
+                        const d: f32 = @floatFromInt(dot(n, code, x[b].q[g * 256 ..][0..256]));
+                        sums[b] = @mulAdd(f32, @mulAdd(f32, p.offset, x[b].sums[g], d), p.scale, sums[b]);
+                    }
+                }
+                inline for (0..batch) |b| out[b * stride + i] = sums[b] * x[b].scale;
+            }
+        }
+    };
+}
+
+test "packed codes and every compiled integer dot agree with scalar Q4" {
+    var src: Code = undefined;
+    var x: [256]i8 = undefined;
+    var expected: i32 = 0;
+    for (&src, 0..) |*b, i| b.* = @truncate(i * 37 + 45);
+    for (&x, 0..) |*v, i| {
+        v.* = @intCast(@as(i32, @intCast(i % 255)) - 127);
+        const q = if (i % 2 == 0) src[i / 2] & 15 else src[i / 2] >> 4;
+        expected += @as(i32, v.*) * q;
+    }
+    const codes = pack(&src);
+    inline for (.{ 16, 32, 64 }) |n| if (n <= width) try std.testing.expectEqual(expected, dot(n, &codes, &x));
+    var f: [256]f32 = undefined;
+    unpack(&f, &codes, .{ .offset = -7.25, .scale = 0.25 });
+    for (f, 0..) |v, i| {
+        const q = if (i % 2 == 0) src[i / 2] & 15 else src[i / 2] >> 4;
+        try std.testing.expectEqual((@as(f32, @floatFromInt(q)) - 7.25) * 0.25, v);
+    }
+}
+
+test "RTNE ties and zero activations" {
+    try std.testing.expectEqual(@as(f32, 2), rne(2.5));
+    try std.testing.expectEqual(@as(f32, -4), rne(-3.5));
+    var x: Input = undefined;
+    x.quantize(&@as([256]f32, @splat(0)));
+    try std.testing.expectEqual(@as(f32, 0x1p-24), x.scale);
+    try std.testing.expectEqual(@as(f32, 0), x.sums[0]);
+}
+
+test "group correction, scale and four-position reuse match independent decode" {
+    const T = extern struct { codes: [8][2]Code, params: [8][2]Param };
+    var tile: T = undefined;
+    var x: [4]Input = undefined;
+    var batch: [32]f32 = undefined;
+    for (&x, 0..) |*in, i| {
+        var row: [512]f32 = undefined;
+        for (&row, 0..) |*v, j| v.* = @as(f32, @floatFromInt((i + 1) * (j % 37))) - 17.5;
+        in.quantize(&row);
+    }
+    for (&tile.codes, &tile.params, 0..) |*codes, *params, i| {
+        codes[0] = @splat(@intCast(0x20 + i));
+        codes[1] = @splat(@intCast(0xf0 + i));
+        params.* = .{ .{ .scale = 0.25, .offset = -1.5 }, .{ .scale = 0.125, .offset = -6.25 } };
+    }
+    const panel = Panel(512).view(std.mem.asBytes(&tile), 8, 0, 8);
+    panel.mul(width, 4, &x, &batch, 8);
+    for (&x, 0..) |*in, b| {
+        var single: [8]f32 = undefined;
+        panel.mul(width, 1, in[0..1], &single, 8);
+        try std.testing.expectEqualSlices(f32, &single, batch[b * 8 ..][0..8]);
+        for (single, 0..) |v, i| {
+            var sum: f32 = 0;
+            for (0..512) |j| {
+                const code = tile.codes[i][j / 256][j % 128];
+                const w: f32 = @floatFromInt(if (j % 256 < 128) code & 15 else code >> 4);
+                const p = tile.params[i][j / 256];
+                sum += (w + p.offset) * p.scale * @as(f32, @floatFromInt(in.q[j]));
+            }
+            try std.testing.expectEqual(sum * in.scale, v);
+        }
+    }
+}
+
+test "SIMD quantization matches scalar ties, small scales and group sums" {
+    var x: [512]f32 = undefined;
+    var a: Input = undefined;
+    for ([_]f32{ 1, 0x1p-24, 0.001, 12.625 }) |scale| {
+        for (&x, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 254)) - 126.5) * scale;
+        x[0] = 127 * scale;
+        a.quantize(&x);
+        try std.testing.expectEqual(half(scale), a.scale);
+        var sums: [2]i32 = @splat(0);
+        for (x, 0..) |v, i| {
+            const expected: i8 = @intFromFloat(@max(-127, @min(127, rne(v / a.scale))));
+            try std.testing.expectEqual(expected, a.q[i]);
+            sums[i / 256] += expected;
+        }
+        for (sums, 0..) |sum, i| try std.testing.expectEqual(@as(f32, @floatFromInt(sum)), a.sums[i]);
+    }
+}

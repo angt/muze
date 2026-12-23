@@ -1,0 +1,568 @@
+const std = @import("std");
+const Io = std.Io;
+const tune = @import("tune");
+const L = @import("layout.zig");
+const q4 = @import("q4.zig");
+const Pool = @import("pool.zig");
+const Cache = @This();
+const Vec = @Vector(16, f32);
+const Head = [L.d]f32;
+pub const Query = [L.q]f32;
+pub const KV = [L.kv]f32;
+
+fn Pair(comptime n: usize) type {
+    return struct { k: [n]f32, v: [n]f32 };
+}
+pub const Local = struct {
+    k: [L.kv]u16,
+    v: [L.kv]u16,
+
+    inline fn pair(item: *const Local, comptime n: usize, base: usize) Pair(n) {
+        var p: Pair(n) = undefined;
+        for (item.k[base..][0..n], item.v[base..][0..n], &p.k, &p.v) |a, b, *x, *y| {
+            x.* = fromBf(a);
+            y.* = fromBf(b);
+        }
+        return p;
+    }
+};
+
+pub fn fromBf(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+fn bf(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+}
+
+const Group = extern struct {
+    data: [16]u8,
+    scale: f16,
+    offset: f16,
+
+    fn put(dst: *Group, src: *const [32]f32) void {
+        const a: @Vector(32, f32) = src.*;
+        const low = @reduce(.Min, a);
+        const high = @reduce(.Max, a);
+        const span = if (high > low) high - low else @abs(high);
+        dst.scale = @floatCast(@max(0x1p-24, span / 15));
+        dst.offset = @floatCast(low / @as(f32, dst.scale));
+        for (&dst.data, 0..) |*b, i| b.* = dst.code(src[i]) | (dst.code(src[i + 16]) << 4);
+    }
+
+    fn code(g: *const Group, x: f32) u8 {
+        return @intFromFloat(@max(0, @min(15, q4.rne(x / g.scale - g.offset))));
+    }
+
+    fn get(g: *const Group, dst: *[32]f32) void {
+        const w: @Vector(16, u8) = g.data;
+        const lo: Vec = @floatFromInt(w & @as(@Vector(16, u8), @splat(15)));
+        const hi: Vec = @floatFromInt(w >> @splat(4));
+        const ofs: Vec = @splat(g.offset);
+        const scale: Vec = @splat(g.scale);
+        dst[0..16].* = (lo + ofs) * scale;
+        dst[16..32].* = (hi + ofs) * scale;
+    }
+};
+pub const Global = extern struct {
+    k: [8]Group,
+    v: [8]Group,
+    pub fn init(k: *const KV, v: *const KV) Global {
+        var g: Global = undefined;
+        for (0..8) |i| {
+            g.k[i].put(k[i * 32 ..][0..32]);
+            g.v[i].put(v[i * 32 ..][0..32]);
+        }
+        return g;
+    }
+    inline fn pair(g: *const Global, comptime n: usize, base: usize) Pair(n) {
+        var p: Pair(n) = undefined;
+        for (0..n / 32) |i| {
+            g.k[base / 32 + i].get(p.k[i * 32 ..][0..32]);
+            g.v[base / 32 + i].get(p.v[i * 32 ..][0..32]);
+        }
+        return p;
+    }
+};
+
+pub fn factor(x: []const f32, eps: f32, scale: f32) f32 {
+    var sum: Vec = @splat(0);
+    for (0..x.len / 16) |i| {
+        const v: Vec = x[i * 16 ..][0..16].*;
+        sum = @mulAdd(Vec, v, v, sum);
+    }
+    return scale / @sqrt(@reduce(.Add, sum) / @as(f32, @floatFromInt(x.len)) + eps);
+}
+
+pub fn norm(x: []f32, weights: ?[]const f32, eps: f32, scale: f32) void {
+    const r = factor(x, eps, scale);
+    if (weights) |w| {
+        for (x, w) |*v, s| v.* = v.* * r * s;
+    } else for (x) |*v| {
+        v.* *= r;
+    }
+}
+
+pub const Rope = struct {
+    cos: [64]f32,
+    sin: [64]f32,
+    const frequencies = blk: {
+        @setEvalBranchQuota(50000);
+        var f: [64]f64 = undefined;
+        for (&f, 0..) |*x, j| x.* = std.math.pow(f64, 500000, -@as(f64, @floatFromInt(j)) / 64);
+        break :blk f;
+    };
+    pub fn init(pos: usize) Rope {
+        var r: Rope = undefined;
+        for (frequencies, 0..) |freq, j| {
+            const angle = freq * @as(f64, @floatFromInt(pos));
+            r.cos[j] = @floatCast(@cos(angle));
+            r.sin[j] = @floatCast(@sin(angle));
+        }
+        return r;
+    }
+    pub fn apply(r: *const Rope, x: *Head) void {
+        for (0..64) |i| {
+            const a = x[i];
+            const b = x[i + 64];
+            x[i] = a * r.cos[i] - b * r.sin[i];
+            x[i + 64] = b * r.cos[i] + a * r.sin[i];
+        }
+    }
+};
+
+// Each query head has an independent online softmax in position order.
+pub const Attention = Heads(32);
+
+fn Heads(comptime heads: usize) type {
+    return struct {
+        const Q = [heads * L.d]f32;
+        result: Q = @splat(0),
+        high: [heads]f32 = @splat(-std.math.inf(f32)),
+        mass: [heads]f32 = @splat(0),
+        pub fn add(s: *@This(), q: *const Q, p: anytype) void {
+            for (0..heads) |h| {
+                const a = h * L.d;
+                const b = h / (s.result.len / p.k.len) * L.d;
+                var dot: Vec = @splat(0);
+                inline for (0..8) |j| {
+                    dot = @mulAdd(Vec, q[a + j * 16 ..][0..16].*, p.k[b + j * 16 ..][0..16].*, dot);
+                }
+                const score = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, L.d)));
+                s.update(h, score, p.v[b..][0..L.d]);
+            }
+        }
+
+        const V = @Vector(heads, f32);
+        const Transpose = [L.d]V;
+        fn across(s: *@This(), qt: *const Transpose, p: *const Pair(L.d)) void {
+            var sums: [16]V = @splat(@splat(0));
+            for (0..8) |g| {
+                inline for (0..16) |c| {
+                    const d = g * 16 + c;
+                    sums[c] = @mulAdd(V, qt[d], @splat(p.k[d]), sums[c]);
+                }
+            }
+            var sum: V = @splat(0);
+            inline for (sums) |partial| sum += partial;
+            const score: [heads]f32 = sum * @as(V, @splat(1.0 / @sqrt(@as(f32, L.d))));
+            for (0..heads) |h| s.update(h, score[h], &p.v);
+        }
+
+        inline fn update(s: *@This(), h: usize, score: f32, values: *const Head) void {
+            const a = h * L.d;
+            if (score <= s.high[h]) {
+                const weight = @exp(score - s.high[h]);
+                s.mass[h] += weight;
+                inline for (0..8) |j| {
+                    const out = s.result[a + j * 16 ..][0..16];
+                    out.* = @mulAdd(Vec, @splat(weight), values[j * 16 ..][0..16].*, out.*);
+                }
+            } else {
+                const old = @exp(s.high[h] - score);
+                s.high[h] = score;
+                s.mass[h] = s.mass[h] * old + 1;
+                inline for (0..8) |j| {
+                    const out = s.result[a + j * 16 ..][0..16];
+                    const prev: Vec = out.*;
+                    out.* = @as(Vec, values[j * 16 ..][0..16].*) + prev * @as(Vec, @splat(old));
+                }
+            }
+        }
+        fn finish(s: *const @This(), q: *Q, gate: *const Q) void {
+            for (q, gate, &s.result, 0..) |*out, g, val, i| out.* = val / s.mass[i / L.d] / (1 + @exp(-g));
+        }
+    };
+}
+pool: ?*Pool = null,
+local: []Local,
+global: []Global,
+spill: ?Io.File = null,
+scratch: []Global = &.{},
+states: []Heads(tune.heads) = &.{},
+spill_read: usize = 0,
+capacity: usize,
+io: Io,
+
+pub fn localBytes(cap: usize) usize {
+    const slots: usize = @min(cap, L.window + 15);
+    return 39 * slots * @sizeOf(Local);
+}
+pub fn globalBytes(cap: usize) usize {
+    return 13 * cap * @sizeOf(Global);
+}
+
+pub fn init(a: std.mem.Allocator, io: Io, cap: usize, budget: usize) !Cache {
+    const keep = @min(cap, budget / globalBytes(1));
+    var cache: Cache = .{
+        .io = io,
+        .capacity = cap,
+        .local = try a.alloc(Local, localBytes(cap) / @sizeOf(Local)),
+        .global = try a.alloc(Global, 13 * keep),
+    };
+    if (keep < cap) {
+        cache.scratch = try a.alloc(Global, 1024);
+        cache.states = try a.alloc(Heads(tune.heads), @as(usize, @min(L.max_prefill, cap)) * (32 / tune.heads));
+        var random: u64 = undefined;
+        io.random(std.mem.asBytes(&random));
+        var buf: [48]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, ".muze-kv-{x}", .{random});
+        const f = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+        errdefer f.close(io);
+        try Io.Dir.cwd().deleteFile(io, path);
+        cache.spill = f;
+    }
+    return cache;
+}
+pub fn deinit(c: *Cache) void {
+    if (c.spill) |file| file.close(c.io);
+}
+
+// A job owns a disjoint group of query heads. Decode each KV head once
+// for up to four positions, preserving each query's original time order.
+pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comptime T: type, items: []const T, pos: usize, q: []Query, gate: []const Query, saved: []Heads(heads)) void {
+    const groups = 32 / heads;
+    const Span = struct {
+        kv: []const T,
+        saved: []Heads(heads),
+
+        fn run(j: *const Pool.Job, i: usize) void {
+            const span: *const @This() = @ptrCast(@alignCast(j.data.ptr));
+            const kv = span.kv;
+            const n = heads * L.d;
+            const tile = i / groups * 4;
+            const size = @min(4, j.out.len / L.q - tile);
+            const first = tile * L.q + (i % groups) * n;
+            const base = (i % groups) / (groups / 2) * L.d;
+            const start = j.block + tile;
+            const oldest = if (T == Local) start + 1 -| L.window else 0;
+            const end = if (T == Local) start + size else @min(start + size, kv.len);
+            var scratch: [4]Heads(heads) = undefined;
+            const offset = tile * groups + (i % groups) * size;
+            const state = if (span.saved.len == 0) scratch[0..size] else span.saved[offset..][0..size];
+            if (span.saved.len == 0) @memset(state, .{});
+            var qt: [4]Heads(heads).Transpose = undefined;
+            if (transpose) for (qt[0..size], 0..) |*m, b| {
+                for (0..L.d) |d| {
+                    inline for (0..heads) |h| m[d][h] = j.out[first + b * L.q + h * L.d + d];
+                }
+            };
+            for (oldest..end) |t| {
+                const p = kv[if (T == Local) t % kv.len else t].pair(L.d, base);
+                const lo = t -| start;
+                const hi = if (T == Local) @min(size, t + L.window - start) else size;
+                for (lo..hi) |b| {
+                    if (transpose) state[b].across(&qt[b], &p) else state[b].add(j.out[first + b * L.q ..][0..n], &p);
+                }
+            }
+            if (j.vectors.len != 0) for (state, 0..) |*a, b| {
+                const off = first + b * L.q;
+                a.finish(j.out[off..][0..n], j.vectors[off..][0..n]);
+            };
+        }
+    };
+    const span = Span{ .kv = items, .saved = saved };
+    const job: Pool.Job = .{
+        .data = std.mem.asBytes(&span),
+        .block = pos,
+        .vectors = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(gate)),
+        .out = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(q)),
+        .stride = L.q,
+        .count = (q.len + 3) / 4 * groups,
+        .kernel = Span.run,
+    };
+    if (pool != null and (pos + q.len) * q.len >= 32) return pool.?.run(job);
+    for (0..job.count) |i| Span.run(&job, i);
+}
+
+fn prepare(q: *Query, k: *KV, rope: ?*const Rope) void {
+    for (0..32) |i| {
+        const head = q[i * L.d ..][0..L.d];
+        norm(head, null, 1e-5, 3.87);
+        if (rope) |r| r.apply(head);
+    }
+    for (0..2) |i| {
+        const head = k[i * L.d ..][0..L.d];
+        norm(head, null, 1e-5, 1);
+        if (rope) |r| r.apply(head);
+    }
+}
+
+pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []Query, k: []KV, v: []const KV, gate: []const Query) !void {
+    const local = L.local(layer);
+    for (q, k, rope) |*query, *key, *r| prepare(query, key, if (local) r else null);
+    const keep = c.global.len / 13;
+    if (!local and pos + q.len > keep) return c.spilled(layer, pos, q, k, v, gate);
+    if (!local) {
+        const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
+        for (memory[pos..], k, v) |*dst, *key, *value| dst.* = Global.init(key, value);
+        return sweep(tune.heads, tune.transpose, c.pool, Global, memory, pos, q, gate, &.{});
+    }
+
+    const size = c.local.len / 39;
+    const ring = c.local[(layer - layer / 4) * size ..][0..size];
+    var start: usize = 0;
+    while (start < q.len) : (start += 16) {
+        const end = @min(start + 16, q.len);
+        for (k[start..end], v[start..end], pos + start..) |*key, *value, t| {
+            const dst = &ring[t % size];
+            for (key, value, &dst.k, &dst.v) |a, b, *x, *y| {
+                x.* = bf(a);
+                y.* = bf(b);
+            }
+        }
+        sweep(tune.heads, tune.transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{});
+    }
+}
+
+// Read the prefix once per block. All queries see the old history. Each
+// new entry contributes only to its own query and the queries after it.
+fn spilled(c: *Cache, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+    const keep = c.global.len / 13;
+    const memory = c.global[(layer / 4) * keep ..][0..keep];
+    const file = c.spill.?;
+    const start = (layer / 4) * (c.capacity - keep) * @sizeOf(Global);
+    const states = c.states[0 .. q.len * (32 / tune.heads)];
+    @memset(states, .{});
+    const prefix = memory[0..@min(keep, pos)];
+    if (prefix.len != 0) sweep(tune.heads, tune.transpose, c.pool, Global, prefix, prefix.len, q, &.{}, states);
+    var off: usize = 0;
+    const old = pos -| keep;
+    while (off < old) {
+        const chunk = c.scratch[0..@min(c.scratch.len, old - off)];
+        try L.readAt(c.io, file, start + off * @sizeOf(Global), std.mem.sliceAsBytes(chunk));
+        c.spill_read += chunk.len * @sizeOf(Global);
+        sweep(tune.heads, tune.transpose, c.pool, Global, chunk, chunk.len, q, &.{}, states);
+        off += chunk.len;
+    }
+    const fresh = c.scratch[0..q.len];
+    for (fresh, k, v) |*g, *key, *value| g.* = Global.init(key, value);
+    sweep(tune.heads, tune.transpose, c.pool, Global, fresh, 0, q, gate, states);
+    const resident = keep -| pos;
+    if (resident != 0) @memcpy(memory[pos..], fresh[0..resident]);
+    try file.writePositionalAll(c.io, std.mem.sliceAsBytes(fresh[resident..]), start + old * @sizeOf(Global));
+}
+
+pub fn apply(c: *Cache, layer: usize, pos: usize, rope: *const Rope, q: *Query, k: *KV, v: *const KV, gate: *const Query) !void {
+    return c.applyBatch(layer, pos, @as(*const [1]Rope, rope), @as(*[1]Query, q), @as(*[1]KV, k), @as(*const [1]KV, v), @as(*const [1]Query, gate));
+}
+
+test "fractional KV groups, constant inputs and GQA" {
+    try std.testing.expectEqual(320, @sizeOf(Global));
+    var q: Query = @splat(1);
+    var k: KV = @splat(0);
+    var v: KV = @splat(-2);
+    @memset(v[L.d..], 4);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var c = try init(arena.allocator(), std.testing.io, 1, globalBytes(1));
+    defer c.deinit();
+    try c.apply(3, 0, &Rope.init(0), &q, &k, &v, &@as(Query, @splat(0)));
+    try std.testing.expectApproxEqAbs(@as(f32, -1), q[2047], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), q[2048], 0.001);
+}
+
+test "global spill and memory yield identical attention, including replay" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var memory = try init(a, std.testing.io, 5, globalBytes(5));
+    defer memory.deinit();
+    var mixed = try init(a, std.testing.io, 5, globalBytes(2));
+    defer mixed.deinit();
+    for ([_]usize{ 0, 1, 2, 3, 2, 3, 4 }, 0..) |pos, i| {
+        var q: Query = @splat(1);
+        q[0] = 0;
+        var copy = q;
+        var k: KV = @splat(-1);
+        k[0] = @floatFromInt(i);
+        var other = k;
+        const v: KV = @splat(@floatFromInt(i));
+        const g: Query = @splat(0.25);
+        const r = Rope.init(pos);
+        try memory.apply(51, pos, &r, &q, &k, &v, &g);
+        try mixed.apply(51, pos, &r, &copy, &other, &v, &g);
+        try std.testing.expectEqualSlices(f32, &q, &copy);
+    }
+}
+
+test "rejected 16-token draft preserves the sliding window at ring wrap" {
+    const cap = L.window + 16;
+    try std.testing.expectEqual(39 * 2063 * 1024, localBytes(cap));
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var c = try init(arena.allocator(), std.testing.io, cap, globalBytes(cap));
+    defer c.deinit();
+    @memset(c.local[0 .. c.local.len / 39], std.mem.zeroes(Local));
+    c.local[15].v[0] = bf(4096);
+    var q: Query = @splat(0);
+    var k: KV = @splat(0);
+    const v: KV = @splat(0);
+    const gate: Query = @splat(0);
+    for ([_]usize{ L.window + 15, L.window + 1 }) |pos| {
+        q = @splat(0);
+        try c.apply(0, pos, &Rope.init(pos), &q, &k, &v, &gate);
+    }
+    try std.testing.expectEqual(@as(f32, 1), q[0]);
+}
+
+test "parallel heads match serial KV through ring wrap and at the global cutoff" {
+    const cap = L.window + 16;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var c = try init(arena.allocator(), std.testing.io, cap, globalBytes(128));
+    defer c.deinit();
+    const keys: KV = blk: {
+        var x: KV = undefined;
+        for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) - 6;
+        break :blk x;
+    };
+    for (c.local[0 .. c.local.len / 39], 0..) |*p, t| for (&p.k, &p.v, 0..) |*x, *y, j| {
+        x.* = bf(keys[(j + t) % L.kv]);
+        y.* = bf(keys[(j + t * 3) % L.kv]);
+    };
+    for (c.global[0..128], 0..) |*g, i| {
+        g.* = Global.init(&keys, &keys);
+        g.v[i % 8].data[0] = @intCast(i);
+    }
+    const cores: [5]u16 = @splat(65535);
+    for ([_]usize{ 2, 5 }) |workers| {
+        var pool: Pool = .{ .io = std.testing.io };
+        try pool.start(cores[0..workers]);
+        defer pool.stop();
+        for ([_]usize{ 0, 0, 3, 3 }, [_]usize{ cap - 1, L.window + 1, 127, 128 }) |layer, pos| {
+            const rope = Rope.init(pos);
+            const gate: Query = @splat(0.5);
+            var expected: Query = undefined;
+            for (&expected, 0..) |*z, i| z.* = keys[i % L.kv];
+            var got = expected;
+            var a = keys;
+            var b = keys;
+            c.pool = null;
+            try c.apply(layer, pos, &rope, &expected, &a, &keys, &gate);
+            c.pool = &pool;
+            try c.apply(layer, pos, &rope, &got, &b, &keys, &gate);
+            try std.testing.expectEqualSlices(f32, &expected, &got);
+        }
+        c.pool = null;
+    }
+}
+
+test "one spill scan per batch preserves causality and overwrites rejected suffixes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var whole = try init(a, std.testing.io, 16, globalBytes(16));
+    defer whole.deinit();
+    var part = try init(a, std.testing.io, 16, globalBytes(2));
+    defer part.deinit();
+    part.scratch = part.scratch[0..4];
+    const q = try a.alloc(Query, 4);
+    const gates = try a.alloc(Query, 4);
+    const expected = try a.alloc(Query, 4);
+    var ropes: [4]Rope = undefined;
+    var keys: [4]KV = undefined;
+    var values: [4]KV = undefined;
+    for ([_]usize{ 0, 4, 8, 6, 10 }, 0..) |pos, step| {
+        for (0..4) |i| {
+            ropes[i] = Rope.init(pos + i);
+            q[i] = @splat(1);
+            gates[i] = @splat(0.25);
+            keys[i] = @splat(1);
+            keys[i][0] = @floatFromInt(i);
+            values[i] = @splat(@floatFromInt(4 * step + i));
+            var key = keys[i];
+            expected[i] = q[i];
+            try whole.apply(3, pos + i, &ropes[i], &expected[i], &key, &values[i], &gates[i]);
+        }
+        const before = part.spill_read;
+        try part.applyBatch(3, pos, &ropes, q, &keys, &values, gates);
+        try std.testing.expectEqual((pos -| 2) * @sizeOf(Global), part.spill_read - before);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(q));
+    }
+}
+
+test "both SIMD directions and a partial query tile match ordered single-query attention" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(37);
+    const rand = prng.random();
+    var items: [73]Global = undefined;
+    for (&items) |*item| {
+        var k: KV = undefined;
+        var v: KV = undefined;
+        for (&k, &v) |*x, *y| {
+            x.* = rand.float(f32) * 2 - 1;
+            y.* = rand.float(f32) * 2 - 1;
+        }
+        item.* = Global.init(&k, &v);
+    }
+    const input = try a.alloc(Query, 9);
+    defer a.free(input);
+    const want = try a.alloc(Query, 9);
+    defer a.free(want);
+    const got = try a.alloc(Query, 9);
+    defer a.free(got);
+    for (input, want, 0..) |*x, *out, i| {
+        for (x) |*v| v.* = rand.float(f32) * 2 - 1;
+        var state: Attention = .{};
+        for (items[0 .. 65 + i]) |*p| state.add(x, &p.pair(L.kv, 0));
+        state.finish(out, x);
+    }
+    var pool: Pool = .{ .io = std.testing.io };
+    try pool.start(&.{ 65535, 65535 });
+    defer pool.stop();
+    inline for (.{ 4, 8 }) |heads| inline for (.{ false, true }) |transpose| {
+        @memcpy(got, input);
+        sweep(heads, transpose, &pool, Global, &items, 64, got, input, &.{});
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+        const states = try a.alloc(Heads(heads), got.len * (32 / heads));
+        defer a.free(states);
+        @memset(states, .{});
+        @memcpy(got, input);
+        sweep(heads, transpose, &pool, Global, items[0..64], 64, got, &.{}, states);
+        sweep(heads, transpose, &pool, Global, items[64..], 0, got, input, states);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+    };
+}
+
+test "staging sixteen local positions preserves the entire first window and the next tile" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cap = L.window + 17;
+    var c = try init(a, std.testing.io, cap, globalBytes(cap));
+    defer c.deinit();
+    @memset(c.local[0 .. c.local.len / 39], std.mem.zeroes(Local));
+    c.local[1].v[0] = bf(4096);
+    const q = try a.alloc(Query, 17);
+    const gates = try a.alloc(Query, 17);
+    @memset(q, @splat(0));
+    @memset(gates, @splat(0));
+    var k: [17]KV = @splat(@splat(0));
+    var v: [17]KV = @splat(@splat(0));
+    var r: [17]Rope = undefined;
+    for (&r, 0..) |*rope, i| rope.* = Rope.init(L.window + i);
+    v[15][0] = 8192;
+    try c.applyBatch(0, L.window, &r, q, &k, &v, gates);
+    for (q, 0..) |*row, i| try std.testing.expectEqual(@as(f32, if (i == 0) 1 else if (i >= 15) 2 else 0), row[0]);
+}

@@ -1,0 +1,19 @@
+.{
+    .name = .muze,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x523a5ed2baadbcbe,
+    .dependencies = .{
+        .xet = .{
+            .url = "git+https://github.com/angt/xet.zig#ba061c3812e9f9d26b26217d5a6b1d662231af9f",
+            .hash = "xet-0.1.0-2xpSQ0zdGACYBKUb2yBD3EGOioRwe2r0-Vjt9MUCCJi4",
+        },
+    },
+    .paths = .{
+        "README.md",
+        "build.zig",
+        "build.zig.zon",
+        "harness",
+        "src",
+    },
+}
