@@ -1,3 +1,7 @@
+<div align="center">
+<img width="680" alt="MUZE" src="https://github.com/user-attachments/assets/8ba75ea2-a176-4a3d-b004-bc07a0350290" />
+</div>
+
 # muze
 
 Run [Meta Muse Glimmer 1.5 30B INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4).
