@@ -4,31 +4,43 @@
 
 # muze
 
-Run [Meta Muse Glimmer 1.5 30B INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4).
+Run [Meta Muse Glimmer 1.5 30B INT4][muse-glimmer] locally on your CPU.
+No GPU required.
 
-## Build
+## Quick start
 
-Needs Zig 0.17.1. Build on the machine that will run inference.
+You need [Zig 0.17.1](https://ziglang.org/download/#release-0.17.1) and
+about 14.4 GB of free disk space for the model.
+
+Run these commands in a terminal on the computer where you'll use muze.
+The first build can take a few minutes as muze tunes itself for your CPU.
 
 ```sh
+git clone https://github.com/angt/muze.git
+cd muze
 zig build
+./zig-out/bin/muze "Write a haiku about snow."
 ```
 
-## Run
+The first run downloads the model from Hugging Face and saves it as
+`muze.bin` in the current directory. After that, you can run muze offline
+from the same directory.
 
-The first run downloads the weights into `muze.bin` in the working
-directory (about 14.4 GB). To prepare the model ahead of time, run
-`muze download`. It reuses an existing compatible pack offline.
+Replace the text in quotes with your own prompt. For longer replies,
+use `-n` to raise the default limit of 32 tokens.
 
 ```sh
-./zig-out/bin/muze hey
+./zig-out/bin/muze -n 128 "Why do snowflakes have six sides?"
 ```
 
-`muze --help` lists all options.
+Use `./zig-out/bin/muze download` to download the model ahead of time
+or `./zig-out/bin/muze --help` to see all options.
 
-On macOS and Linux, Muze checks whether mapped weights stay in RAM and
-streams more of them if pages are evicted. Use `--ram MiB` to fix the
-budget or `--ram 0` to stream all weights.
+## Memory
+
+The whole model doesn't have to fit in RAM. On macOS and Linux, muze
+automatically adjusts how much it keeps in RAM and reads the rest from
+disk. Use `--ram MiB` to set a budget or `--ram 0` to stream all weights.
 
 ## Benchmark
 
@@ -46,3 +58,5 @@ and sustained throughput when the measured runs fault in pages.
 ```sh
 zig build test
 ```
+
+[muse-glimmer]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4
