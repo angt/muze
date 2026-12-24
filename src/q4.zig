@@ -77,7 +77,8 @@ pub fn unpack(dst: *[256]f32, codes: *const Code, p: Param) void {
 pub const i8mm = cpu.arch == .aarch64 and cpu.has(.aarch64, .i8mm);
 pub const wide = cpu.arch == .x86_64 and cpu.has(.x86, .avx512vnni) and cpu.has(.x86, .avx512bw);
 const vnni256 = cpu.arch == .x86_64 and (cpu.has(.x86, .avxvnni) or (wide and cpu.has(.x86, .avx512vl)));
-pub const width = if (wide) 64 else if (cpu.arch == .x86_64 and cpu.has(.x86, .avx2)) 32 else 16;
+const avx2 = cpu.arch == .x86_64 and cpu.has(.x86, .avx2);
+pub const width = if (wide) 64 else if (avx2) 32 else 16;
 
 // Fixed-width dot products for Zig's LLVM backend. These names are compiler
 // intrinsics. No external object or runtime implementation is involved.
@@ -93,7 +94,7 @@ inline fn madd(comptime n: usize, acc: @Vector(n / 4, i32), a: @Vector(n, u8), b
     if (comptime n == 32 and vnni256) return @"llvm.x86.avx512.vpdpbusd.256"(acc, a, b);
     if (comptime cpu.arch == .aarch64 and cpu.has(.aarch64, .dotprod))
         return @"llvm.aarch64.neon.sdot.v4i32.v16i8"(acc, @bitCast(a), b);
-    if (comptime n == 32 and cpu.arch == .x86_64 and cpu.has(.x86, .avx2)) {
+    if (comptime n == 32 and avx2) {
         const pairs = @"llvm.x86.avx2.pmadd.ub.sw"(a, b);
         return acc + @"llvm.x86.avx2.pmadd.wd"(pairs, @splat(1));
     }
@@ -342,10 +343,10 @@ pub const Stripe = extern struct {
         return b;
     }
 
-    inline fn wordDot(comptime n: usize, acc: @Vector(n / 4, i32), w: @Vector(n, u8), x: *const [16]i8, comptime lane: usize) @Vector(n / 4, i32) {
+    inline fn broadcast(comptime n: usize, x: *const [16]i8, comptime lane: usize) @Vector(n, i8) {
         const I = @Vector(n / 4, i32);
         const words: @Vector(4, i32) = @bitCast(@as(@Vector(16, i8), x.*));
-        return madd(n, acc, w, @bitCast(@as(I, @splat(words[lane]))));
+        return @bitCast(@as(I, @splat(words[lane])));
     }
 
     pub fn mul(groups: []const Stripe, comptime n: usize, comptime batch: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, out: []f32, stride: usize) void {
@@ -361,14 +362,20 @@ pub const Stripe = extern struct {
         const I = @Vector(lanes, i32);
         const V = @Vector(lanes, f32);
         const W = @Vector(n, u8);
-        const chains = if (batch * blocks == 1) 4 else if (batch * blocks <= 4) 2 else 1;
+        const narrow = n == 32 and avx2 and !vnni256;
+        // Unroll pairs to overlap independent sums without expanding the four-token kernel.
+        const unroll = if (narrow and batch == 2) 8 else 1;
+        const chains = if (narrow or batch * blocks > 4) 1 else if (batch * blocks == 1) 4 else 2;
         // VNNI accepts unsigned bytes. Leave high nibbles scaled by 16
         // until the final integer reduction. AVX2 pairs would saturate.
-        const masked = mode == .masked and batch == 1;
+        const masked = mode == .masked and batch == 1 and !narrow;
         var sums: [batch][blocks]V = @splat(@splat(@splat(0)));
         for (groups, 0..) |*group, g| {
             var a: [batch][blocks][chains]I = @splat(@splat(@splat(@splat(0))));
-            for (0..8) |i| {
+            for (0..8 / unroll) |part| inline for (0..unroll) |index| {
+                const i = part * unroll + index;
+                // Four words contribute at most 16 * 15 * 128 = 30720 per i16 lane.
+                var pairs: [batch][blocks]@Vector(16, i16) = @splat(@splat(@splat(0)));
                 if (ahead != 0 and batch == 1 and g + ahead < groups.len) {
                     const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
                     inline for (0..4 / step) |j| @prefetch(&groups[g + ahead].codes[4 * i + j * step], .{});
@@ -380,14 +387,24 @@ pub const Stripe = extern struct {
                         const hi = if (masked) w & @as(W, @splat(0xf0)) else w >> @splat(4);
                         inline for (0..batch) |b| {
                             const q = x[b].q[g * 256 + i * 16 ..];
+                            const qlo = broadcast(n, q[0..16], j);
+                            const qhi = broadcast(n, q[128..144], j);
+                            if (narrow) {
+                                pairs[b][z] += @"llvm.x86.avx2.pmadd.ub.sw"(lo, qlo);
+                                pairs[b][z] += @"llvm.x86.avx2.pmadd.ub.sw"(hi, qhi);
+                                continue;
+                            }
                             const l = &a[b][z][2 * j % chains];
                             const h = &a[b][z][(2 * j + 1) % chains];
-                            l.* = wordDot(n, l.*, lo, q[0..16], j);
-                            h.* = wordDot(n, h.*, hi, q[128..144], j);
+                            l.* = madd(n, l.*, lo, qlo);
+                            h.* = madd(n, h.*, hi, qhi);
                         }
                     }
                 }
-            }
+                if (narrow) inline for (0..batch) |b| inline for (0..blocks) |z| {
+                    a[b][z][0] += @"llvm.x86.avx2.pmadd.wd"(pairs[b][z], @splat(1));
+                };
+            };
             inline for (0..blocks) |z| {
                 const scale: V = @floatCast(@as(@Vector(lanes, f16), group.scale[start + z * lanes ..][0..lanes].*));
                 const offset: V = @floatCast(@as(@Vector(lanes, f16), group.offset[start + z * lanes ..][0..lanes].*));
@@ -464,6 +481,24 @@ test "packed codes and every compiled integer dot agree with scalar Q4" {
     for (f, 0..) |v, i| {
         const q = if (i % 2 == 0) src[i / 2] & 15 else src[i / 2] >> 4;
         try std.testing.expectEqual((@as(f32, @floatFromInt(q)) - 7.25) * 0.25, v);
+    }
+}
+
+test "striped Q4 preserves every token at signed byte limits" {
+    const group: Stripe = .{ .codes = @splat(@splat(0xff)), .scale = @splat(1), .offset = @splat(0) };
+    const values = [_]i8{ -128, 127, -127, 1 };
+    var x: [values.len]Input = undefined;
+    for (&x, values) |*in, v| {
+        @memset(in.q[0..256], v);
+        in.sums[0] = @floatFromInt(256 * @as(i32, v));
+        in.scale = 1;
+    }
+    inline for (1..x.len + 1) |batch| {
+        var out: [batch * 16]f32 = @splat(0);
+        Stripe.mul(&.{group}, width, batch, .stripe4, 0, x[0..batch], &out, 16);
+        for (x[0..batch], 0..) |*in, b| {
+            for (out[b * 16 ..][0..16]) |v| try std.testing.expectEqual(15 * in.sums[0], v);
+        }
     }
 }
 
