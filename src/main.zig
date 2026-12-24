@@ -6,6 +6,7 @@ const Engine = @import("engine.zig");
 const Bench = @import("bench.zig");
 const Draft = @import("draft.zig");
 const Sampler = @import("sampler.zig");
+const Predictor = @import("predictor.zig");
 const host = @import("host.zig");
 const tune = @import("tune");
 const hub = @import("hub.zig");
@@ -26,8 +27,8 @@ const usage =
     \\  --repack      Convert an existing pack locally to the tuned layout
     \\  --ram MiB     Budget for mapped weights and global KV (default auto)
     \\  --draft N     Verify blocks of 2..16 tokens with DFlash-2 INT4
-    \\  --lookup N    Verify blocks of 2..16 tokens from repeated text
-    \\  -n N          Maximum continuation length (default 32)
+    \\  --lookup N    Override auto lookup (0 off, 2 always pair, 3..16 repeat text)
+    \\  -n N          Maximum new tokens (default 32, 32K means 32768)
     \\  --seed N      Reproduce sampling (temperature 1, top-k 64, top-p 0.95)
     \\  --greedy      Always take the highest score instead of sampling
     \\  --raw         Continue raw text without the chat template
@@ -43,13 +44,19 @@ const Options = struct {
     ram: ?usize = null,
     count: usize = 32,
     width: usize = 1,
-    lookup: usize = 1,
+    lookup: ?usize = null,
     seed: ?u64 = null,
     greedy: bool = false,
     raw: bool = false,
     verbose: bool = false,
     logits: ?Str = null,
     text: ?Str = null,
+
+    fn lookupWidth(o: Options) usize {
+        if (o.lookup) |width| return width;
+        if (o.width > 1 or o.count < 3 or tune.verify_us[0][0] == 0) return 0;
+        return 2;
+    }
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
@@ -79,10 +86,15 @@ const Options = struct {
                         .@"--logits" => o.logits = value,
                         .@"--seed" => o.seed = try std.fmt.parseInt(u64, value, 10),
                         .@"--ram" => o.ram = @as(usize, try std.fmt.parseInt(u32, value, 10)) << 20,
-                        .@"-n" => o.count = try std.fmt.parseInt(u32, value, 10),
+                        .@"-n" => {
+                            const k = std.ascii.endsWithIgnoreCase(value, "k");
+                            const digits = if (k) value[0 .. value.len - 1] else value;
+                            const n: usize = try std.fmt.parseInt(u32, digits, 10);
+                            o.count = if (k) n * 1024 else n;
+                        },
                         .@"--draft", .@"--lookup" => {
                             const width = try std.fmt.parseInt(u8, value, 10);
-                            if (width < 2 or width > 16) return error.BadBlockSize;
+                            if (width == 1 or width > 16 or (width == 0 and key == .@"--draft")) return error.BadBlockSize;
                             if (key == .@"--draft") o.width = width else o.lookup = width;
                         },
                         else => unreachable,
@@ -187,9 +199,15 @@ pub fn main(init: std.process.Init) !void {
         break :blk budget;
     };
     var e: Engine = undefined;
-    const history = if (o.lookup > 1) try a.alloc(u32, capacity) else null;
+    const width = o.lookupWidth();
+    const predictor = if (width == 2 and draft == null) try a.create(Predictor) else null;
+    if (predictor) |p| {
+        p.* = .{ .space = t.ranks.get(" ") orelse return error.InvalidTokenizer };
+        for (ids) |id| p.push(id);
+    }
+    const history = if (width >= 2 and predictor == null) try a.alloc(u32, capacity) else null;
     if (history) |h| @memcpy(h[0..ids.len], ids);
-    try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, o.lookup), draft != null);
+    try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, width), draft != null);
     defer e.deinit();
     if (o.ram == null) e.weights.automatic = .{ .allocator = a, .fixed = Engine.kvBytes(capacity) + extra };
     if (!o.greedy) e.sampler.seed = o.seed orelse blk: {
@@ -227,8 +245,15 @@ pub fn main(init: std.process.Init) !void {
     var n: usize = 0;
     var proposed: usize = 0;
     var accepted: usize = 0;
+    var passes: usize = 0;
     var available: usize = 1;
+    const auto = o.lookup == null and predictor != null;
+    var timing: Predictor.Timing = .{};
+    const reads = e.weights.read_bytes;
+    const faults = if (o.verbose) host.pageIns() else 0;
+    const decode_start = if (o.verbose) Io.Timestamp.now(io, .awake) else undefined;
     outer: while (true) {
+        var carry: ?u32 = null;
         for (0..available) |i| {
             const selected = e.sampler.pick(n, e.row(i));
             const id = selected.id;
@@ -239,8 +264,13 @@ pub fn main(init: std.process.Init) !void {
             try Io.File.stdout().writeStreamingAll(io, t.pieces[id]);
             n += 1;
             if (n == o.count) break :outer;
+            if (predictor) |p| p.push(id);
             if (history) |h| h[ids.len + n - 1] = id;
             if (!matched) {
+                // Row one followed a rejected token. Its draw is only a
+                // proposal for the same position in the next target pass.
+                if (predictor != null and i + 1 < available and n + 1 < o.count)
+                    carry = e.sampler.pick(n, e.row(i + 1)).id;
                 if (e.pos > ids.len) {
                     e.pos -= available - (i + 1);
                     if (draft) |*d| d.record(&e, i + 1);
@@ -250,19 +280,38 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         const left = o.count - n;
-        available = if (history) |h| lookup(h[0 .. ids.len + n], block[0..@min(o.lookup, left)]) else 1;
+        const window = block[0..@min(width, left)];
+        available = if (predictor) |p|
+            p.propose(window, carry, if (auto) timing.price(tune.verify_us, e.pos) else null)
+        else if (history) |h|
+            lookup(h[0 .. ids.len + n], window)
+        else
+            1;
         if (available == 1 and left > 1 and draft != null) {
             available = @min(o.width, left);
             try draft.?.propose(&e, block[0..available], n);
         }
         proposed += available - 1;
+        passes += 1;
+        const start = if (auto) Io.Timestamp.now(io, .awake) else undefined;
         try e.forward(block[0..available], .{ .rank = available });
+        if (auto) timing.record(e.weights.mapped, available, start.untilNow(io, .awake).toMicroseconds());
     }
     try Io.File.stdout().writeStreamingAll(io, "\n");
     if (o.verbose) {
+        // The first draw comes from prefill. Count the stop decision, if any.
+        const draws = n - @intFromBool(n == o.count);
+        const us = decode_start.untilNow(io, .awake).toMicroseconds();
+        const rate = @as(f64, @floatFromInt(draws)) * 1e6 / @as(f64, @floatFromInt(@max(1, us)));
+        std.debug.print("decode {d} draws in {d} us  {d:.3} tok/s  {d} MiB streamed  {d} page-ins  {d} passes\n", .{
+            draws, us, rate, (e.weights.read_bytes - reads) >> 20, host.pageIns() -| faults, passes,
+        });
         e.weights.report(mapped, "");
         if (e.weights.read_bytes != 0) std.debug.print("streamed {d} MiB\n", .{e.weights.read_bytes >> 20});
-        if (proposed != 0) std.debug.print("draft accepted {d}/{d}\n", .{ accepted, proposed });
+        if (proposed != 0 or predictor != null) {
+            const method = if (draft != null) "draft" else "lookup";
+            std.debug.print("{s} accepted {d}/{d}\n", .{ method, accepted, proposed });
+        }
         if (e.cache.spill != null) std.debug.print("KV read {d} bytes\n", .{e.cache.spill_read});
     }
 }
@@ -275,6 +324,7 @@ test {
     _ = host;
     _ = Draft;
     _ = Sampler;
+    _ = Predictor;
     _ = @import("attention.zig");
     _ = @import("q4.zig");
     _ = @import("pack.zig");
@@ -293,6 +343,17 @@ test "lookup matches prior text, overlaps periods and bounds speculative width" 
     try std.testing.expectEqualSlices(u32, &.{ 2, 1, 2, 1, 2, 1, 2 }, b[0..7]);
     try std.testing.expectEqual(1, lookup(&.{ 2, 2, 2 }, b[0..1]));
     try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--lookup", "17", "x" }));
+}
+
+test "continuation limits in tokens and multiples of 1024" {
+    inline for (.{ "32768", "32k", "32K" }) |value| {
+        const o = try Options.parse(&.{ "muze", "--lookup", "2", "-n", value, "x" });
+        try std.testing.expectEqual(32768, o.count);
+    }
+    try std.testing.expectEqual(L.limit, (try Options.parse(&.{ "muze", "-n", "1024K", "x" })).count);
+    inline for (.{ "0K", "1025k", "4294967295K" }) |value|
+        try std.testing.expectError(error.BadTokenCount, Options.parse(&.{ "muze", "-n", value, "x" }));
+    try std.testing.expectError(error.InvalidCharacter, Options.parse(&.{ "muze", "-n", "K", "x" }));
 }
 
 test "download prepares only the default pack" {
@@ -318,4 +379,17 @@ test "sampling defaults and seed parsing" {
     try std.testing.expect(!o.greedy and o.seed == null);
     try std.testing.expectEqual(@as(?u64, 0), (try Options.parse(&.{ "muze", "--seed", "0", "text" })).seed);
     try std.testing.expectError(error.ConflictingSamplingOptions, Options.parse(&.{ "muze", "--greedy", "--seed", "123", "text" }));
+}
+
+test "automatic lookup respects explicit widths, draft and short limits" {
+    const auto = try Options.parse(&.{ "muze", "x" });
+    try std.testing.expect(auto.lookup == null);
+    try std.testing.expectEqual(if (tune.verify_us[0][0] == 0) @as(usize, 0) else 2, auto.lookupWidth());
+    try std.testing.expectEqual(0, (try Options.parse(&.{ "muze", "--lookup", "0", "x" })).lookupWidth());
+    try std.testing.expectEqual(0, (try Options.parse(&.{ "muze", "-n", "2", "x" })).lookupWidth());
+    try std.testing.expectEqual(0, (try Options.parse(&.{ "muze", "--draft", "4", "x" })).lookupWidth());
+    try std.testing.expectEqual(2, (try Options.parse(&.{ "muze", "--draft", "4", "--lookup", "2", "x" })).lookupWidth());
+    try std.testing.expectEqual(16, (try Options.parse(&.{ "muze", "--lookup", "16", "x" })).lookupWidth());
+    try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--lookup", "1", "x" }));
+    try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--draft", "0", "x" }));
 }

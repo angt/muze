@@ -5,6 +5,7 @@ pub const ram = 0;
 pub const slab = 4 << 20;
 pub const stripes = true;
 pub const prefetch = 0;
+pub const verify_us = [2][2]u32{ .{ 0, 0 }, .{ 0, 0 } };
 pub const cutoff = 2;
 pub const prefill = 64;
 pub const reader = 65535;

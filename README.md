@@ -27,7 +27,8 @@ The first run downloads the model from Hugging Face and saves it as
 from the same directory.
 
 Replace the text in quotes with your own prompt. For longer replies,
-use `-n` to raise the default limit of 32 tokens.
+use `-n` to raise the default limit of 32 tokens. For example, `-n 32K`
+allows up to 32,768 new tokens. The model can finish earlier.
 
 ```sh
 ./zig-out/bin/muze -n 128 "Why do snowflakes have six sides?"
