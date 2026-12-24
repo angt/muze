@@ -10,31 +10,34 @@ const Pool = @import("pool.zig");
 const Bench = @This();
 const Str = []const u8;
 
-pub const usage =
+pub const usage = std.fmt.comptimePrint(
     \\muze bench [CASE ...] [--runs N] [--json]
     \\muze bench chat|check [--prompt TEXT] [-n N] [--seed N] [--ram MiB] [--model FILE]
     \\muze bench --compare FILE [--model FILE]
     \\
-    \\Offline by default. Choose any kernels or run all of them.
+    \\Offline by default. Name kernels or run the standard suite.
     \\  read   128 MiB parallel scan       quant    64 FFN input vectors
     \\  qkv    Q/K/V and attention gate    out      attention output
     \\  gate   fused gate + up + SwiGLU    down     FFN output
     \\  layer  eight projections           pair     same layer for two positions
     \\  head   rank 19,968 vocabulary rows local    local attention at 2K
     \\  global global attention at 32K     prefill  gate for 512 tokens in tuned batches
+    \\  local256 and global256 run the same attention at 256 tokens
+    \\  Optional cases for 2 and 16 queries at 2K local and 32K global
+    \\    local_pair  global_pair  local_prompt  global_prompt
     \\
     \\Use a local pack for chat or check. Run 'muze download' first.
     \\  chat   sample a reply (seed 42, limit 16, auto lookup or --lookup 0|2)
     \\  check  compare split/whole first logits and serial/paired IDs and text
     \\
-    \\--runs N  Repeat kernels (default 19) or sessions (default 1)
+    \\--runs N  Repeat kernels (default {d}) or sessions (default 1)
     \\--json    Write a replayable report including the prompt and sampled IDs
     \\--compare FILE  Replay a saved report and check outputs
     \\
-;
+, .{@import("paired.zig").count});
 
 const Mode = enum { micro, chat, check };
-const all = std.enums.values(Micro.Case);
+const all = std.enums.values(Micro.Case)[0..@backingInt(Micro.Case.local_pair)];
 const Settings = struct {
     mode: Mode,
     cases: []const Micro.Case,
@@ -262,6 +265,7 @@ const Report = struct {
     cutoff: usize = tune.cutoff,
     prefill: usize = tune.prefill,
     decode: tune.Phase = tune.decode,
+    pair: tune.Phase = tune.pair,
     prompt: tune.Phase = tune.prompt,
     pack: Str = &L.pack_magic,
     revision: ?Str = null,
@@ -357,11 +361,13 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
     try w.print("{s}   {s}   plan {x}   prefetch {d}   switch {d}   batch {d}\n", .{
         r.cpu, r.pack, r.plan orelse 0, r.prefetch, r.cutoff, r.prefill,
     });
-    inline for (.{ "decode", "prompt" }) |name| {
+    inline for (.{ "decode", "pair", "prompt" }) |name| {
         const p = @field(r, name);
         const mode = if (std.mem.eql(u8, r.pack, "MUSE15Q1")) "planar" else p.mode;
-        try w.print("{s:<8} {s}   {d} workers   {d} rows   {d} B   {d} heads{s}\n", .{
-            name, mode, p.workers, p.rows, p.bytes, p.heads, if (p.transpose) " transposed" else "",
+        try w.print("{s:<8} {s}   {d} workers   {d} rows   {d} B   local {d}{s}   global {d}{s}   long {d}{s}\n", .{
+            name,                              mode,                         p.workers,      p.rows,                              p.bytes,
+            p.heads,                           if (p.transpose) "T" else "", p.global.heads, if (p.global.transpose) "T" else "", p.long.heads,
+            if (p.long.transpose) "T" else "",
         });
     }
     if (base) |old| {
@@ -388,7 +394,7 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
     const rank = trim(r.settings.runs, results.len);
     if (w) |out| {
         try out.print("\nOffline kernels   {d} samples after warmup   GB/s uses input payload\n", .{r.settings.runs});
-        try out.writeAll("case       batch   median us    IQR %     GB/s    faults");
+        try out.writeAll("case          batch   median us    IQR %     GB/s    faults");
         if (base != null) try out.writeAll("    speed vs saved   median bounds");
         try out.writeByte('\n');
     }
@@ -400,7 +406,7 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
         k.* = try Micro.run(arena.allocator(), &pool, name, ns);
         if (w) |out| {
             const now = Stats.from(ns, rank);
-            try out.print("{s:<9} {d:6} {d:11.2} {d:8.1} {d:8.2} {d:9}", .{
+            try out.print("{s:<13} {d:5} {d:11.2} {d:8.1} {d:8.2} {d:9}", .{
                 @tagName(name), k.batch, now.mid / 1000, now.spread, number(k.payload_bytes) / now.mid, k.faults,
             });
             if (base) |old| {

@@ -12,7 +12,26 @@ const Sampler = @import("sampler.zig");
 const host = @import("host.zig");
 const Micro = @This();
 
-pub const Case = enum { read, quant, qkv, out, gate, down, head, local, global, layer, pair, prefill };
+pub const Case = enum {
+    read,
+    quant,
+    qkv,
+    out,
+    gate,
+    down,
+    head,
+    local256,
+    global256,
+    local,
+    global,
+    layer,
+    pair,
+    prefill,
+    local_pair,
+    global_pair,
+    local_prompt,
+    global_prompt,
+};
 
 pool: *Pool,
 a: std.mem.Allocator,
@@ -96,27 +115,42 @@ const Quant = struct {
     }
 };
 
-fn attention(comptime T: type, comptime count: usize, m: *Micro, name: Case, times: []u64) !Result {
+fn attention(comptime T: type, count: usize, n: usize, m: *Micro, name: Case, times: []u64) !Result {
     const Sweep = struct {
         pool: *Pool,
         items: []T,
-        input: A.Query,
-        gate: A.Query,
-        q: A.Query = undefined,
+        input: []A.Query,
+        gate: []A.Query,
+        q: []A.Query,
 
         fn run(t: *@This()) !void {
-            t.q = t.input;
-            A.sweep(tune.decode.heads, tune.decode.transpose, t.pool, T, t.items, count - 1, @as(*[1]A.Query, &t.q), @as(*const [1]A.Query, &t.gate), &.{});
+            @memcpy(t.q, t.input);
+            if (t.q.len == 2) return t.apply(tune.pair);
+            if (t.q.len < tune.cutoff) t.apply(tune.decode) else t.apply(tune.prompt);
+        }
+
+        fn apply(t: *@This(), comptime phase: tune.Phase) void {
+            const pos = t.items.len - t.q.len;
+            if (T == A.Local) return A.sweep(phase.heads, phase.transpose, t.pool, T, t.items, pos, t.q, t.gate, &.{});
+            if (t.items.len > L.window)
+                return A.sweep(phase.long.heads, phase.long.transpose, t.pool, T, t.items, pos, t.q, t.gate, &.{});
+            A.sweep(phase.global.heads, phase.global.transpose, t.pool, T, t.items, pos, t.q, t.gate, &.{});
         }
 
         fn digest(t: *const @This()) !u64 {
-            return digestValues(&t.q);
+            return digestValues(Engine.flat(t.q));
         }
     };
     const items = try m.a.alloc(T, count);
-    var task = Sweep{ .pool = m.pool, .items = items, .input = undefined, .gate = undefined };
-    floats(m.random, &task.input);
-    floats(m.random, &task.gate);
+    var task = Sweep{
+        .pool = m.pool,
+        .items = items,
+        .input = try m.a.alloc(A.Query, n),
+        .gate = try m.a.alloc(A.Query, n),
+        .q = try m.a.alloc(A.Query, n),
+    };
+    floats(m.random, Engine.flat(task.input));
+    floats(m.random, Engine.flat(task.gate));
     for (items) |*v| {
         var k: A.KV = undefined;
         var val: A.KV = undefined;
@@ -130,7 +164,7 @@ fn attention(comptime T: type, comptime count: usize, m: *Micro, name: Case, tim
         }
     }
     m.bytes = std.mem.sliceAsBytes(items).len;
-    return m.measure(name, 1, times, &task);
+    return m.measure(name, n, times, &task);
 }
 
 // Synthesize finite, signed weights in the actual file layout.
@@ -205,7 +239,8 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
     var gen = std.Random.DefaultPrng.init(42);
     var m = Micro{ .a = a, .pool = pool, .random = gen.random() };
     const batch = switch (name) {
-        .pair => 2,
+        .pair, .local_pair, .global_pair => 2,
+        .local_prompt, .global_prompt => 16,
         .prefill => tune.prefill,
         else => @as(usize, 1),
     };
@@ -225,8 +260,10 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
             m.bytes = std.mem.sliceAsBytes(src).len;
             return m.measure(name, 1, times, Quant{ .src = src, .dst = try a.alloc(q4.Input, src.len) });
         },
-        .local => return attention(A.Local, L.window, &m, name, times),
-        .global => return attention(A.Global, 32768, &m, name, times),
+        .local256 => return attention(A.Local, 256, batch, &m, name, times),
+        .global256 => return attention(A.Global, 256, batch, &m, name, times),
+        .local, .local_pair, .local_prompt => return attention(A.Local, L.window, batch, &m, name, times),
+        .global, .global_pair, .global_prompt => return attention(A.Global, 32768, batch, &m, name, times),
         else => {},
     }
     const n = if (name == .prefill) L.max_prefill else batch;

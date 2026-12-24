@@ -12,9 +12,11 @@ pub const prefill = 64;
 pub const reader = 65535;
 pub const cores: [4]u16 = @splat(reader);
 
-pub const Phase = struct { workers: usize = cores.len, rows: usize = 64, bytes: usize = 16, mode: []const u8, heads: usize = 4, transpose: bool = false };
+pub const Heads = struct { heads: usize = 4, transpose: bool = false };
+pub const Phase = struct { workers: usize = cores.len, rows: usize = 64, bytes: usize = 16, mode: []const u8, heads: usize = 4, transpose: bool = false, global: Heads = .{}, long: Heads = .{} };
 pub const decode: Phase = .{ .mode = "stripe2" };
 pub const prompt: Phase = .{ .mode = "stripe4" };
+pub const pair = prompt;
 pub fn phase(n: usize) Phase {
     return if (n < cutoff) decode else prompt;
 }

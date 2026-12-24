@@ -17,13 +17,14 @@ pub const Local = struct {
     k: [L.kv]u16,
     v: [L.kv]u16,
 
-    inline fn pair(item: *const Local, comptime n: usize, base: usize) Pair(n) {
-        var p: Pair(n) = undefined;
-        for (item.k[base..][0..n], item.v[base..][0..n], &p.k, &p.v) |a, b, *x, *y| {
-            x.* = fromBf(a);
-            y.* = fromBf(b);
+    inline fn unpack(item: *const Local, base: usize, p: *Pair(L.d)) void {
+        inline for (0..L.d / 16) |i| {
+            const j = i * 16;
+            const k: @Vector(16, u32) = @as(@Vector(16, u16), item.k[base + j ..][0..16].*);
+            const v: @Vector(16, u32) = @as(@Vector(16, u16), item.v[base + j ..][0..16].*);
+            p.k[j..][0..16].* = @bitCast(k << @splat(16));
+            p.v[j..][0..16].* = @bitCast(v << @splat(16));
         }
-        return p;
     }
 };
 
@@ -75,13 +76,11 @@ pub const Global = extern struct {
         }
         return g;
     }
-    inline fn pair(g: *const Global, comptime n: usize, base: usize) Pair(n) {
-        var p: Pair(n) = undefined;
-        for (0..n / 32) |i| {
+    inline fn unpack(g: *const Global, base: usize, p: anytype) void {
+        inline for (0..p.k.len / 32) |i| {
             g.k[base / 32 + i].get(p.k[i * 32 ..][0..32]);
             g.v[base / 32 + i].get(p.v[i * 32 ..][0..32]);
         }
-        return p;
     }
 };
 
@@ -141,14 +140,18 @@ fn Heads(comptime heads: usize) type {
         high: [heads]f32 = @splat(-std.math.inf(f32)),
         mass: [heads]f32 = @splat(0),
         pub fn add(s: *@This(), q: *const Q, p: anytype) void {
-            for (0..heads) |h| {
+            var scores: [heads]f32 = undefined;
+            inline for (0..heads) |h| {
                 const a = h * L.d;
                 const b = h / (s.result.len / p.k.len) * L.d;
                 var dot: Vec = @splat(0);
                 inline for (0..8) |j| {
                     dot = @mulAdd(Vec, q[a + j * 16 ..][0..16].*, p.k[b + j * 16 ..][0..16].*, dot);
                 }
-                const score = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, L.d)));
+                scores[h] = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, L.d)));
+            }
+            for (scores, 0..) |score, h| {
+                const b = h / (s.result.len / p.k.len) * L.d;
                 s.update(h, score, p.v[b..][0..L.d]);
             }
         }
@@ -271,8 +274,12 @@ pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
                     inline for (0..heads) |h| m[d][h] = j.out[first + b * L.q + h * L.d + d];
                 }
             };
+            var index: usize = if (T == Local) oldest % kv.len else oldest;
             for (oldest..end) |t| {
-                const p = kv[if (T == Local) t % kv.len else t].pair(L.d, base);
+                var p: Pair(L.d) = undefined;
+                kv[index].unpack(base, &p);
+                index += 1;
+                if (T == Local and index == kv.len) index = 0;
                 const lo = t -| start;
                 const hi = if (T == Local) @min(size, t + L.window - start) else size;
                 for (lo..hi) |b| {
@@ -324,20 +331,18 @@ pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []
         }
     };
     Pool.tokens(c.pool, q.len, Batch{ .q = q, .k = k, .rope = if (local) rope else null }, Batch.run);
+    if (q.len == 2) return c.attend(tune.pair, layer, pos, q, k, v, gate);
     if (q.len < tune.cutoff) return c.attend(tune.decode, layer, pos, q, k, v, gate);
     return c.attend(tune.prompt, layer, pos, q, k, v, gate);
 }
 
 fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
-    const local = L.local(layer);
-    const keep = c.global.len / 13;
-    if (!local and pos + q.len > keep) return c.spilled(phase, layer, pos, q, k, v, gate);
-    if (!local) {
-        const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
-        for (memory[pos..], k, v) |*dst, *key, *value| dst.* = Global.init(key, value);
-        return sweep(phase.heads, phase.transpose, c.pool, Global, memory, pos, q, gate, &.{});
+    if (!L.local(layer)) {
+        // Choose once for the whole sweep, including every chunk of a spill.
+        if (pos + q.len > L.window)
+            return c.attendGlobal(phase.long, layer, pos, q, k, v, gate);
+        return c.attendGlobal(phase.global, layer, pos, q, k, v, gate);
     }
-
     const size = c.local.len / 39;
     const ring = c.local[(layer - layer / 4) * size ..][0..size];
     var start: usize = 0;
@@ -354,14 +359,22 @@ fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []
     }
 }
 
+fn attendGlobal(c: *Cache, comptime p: tune.Heads, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+    const keep = c.global.len / 13;
+    if (pos + q.len > keep) return c.spilled(p, layer, pos, q, k, v, gate);
+    const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
+    for (memory[pos..], k, v) |*dst, *key, *value| dst.* = Global.init(key, value);
+    sweep(p.heads, p.transpose, c.pool, Global, memory, pos, q, gate, &.{});
+}
+
 // Read the prefix once per block. All queries see the old history. Each
 // new entry contributes only to its own query and the queries after it.
-fn spilled(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+fn spilled(c: *Cache, comptime phase: tune.Heads, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
     const keep = c.global.len / 13;
     const memory = c.global[(layer / 4) * keep ..][0..keep];
     const file = c.spill.?;
     const start = (layer / 4) * (c.capacity - keep) * @sizeOf(Global);
-    // Both groupings use exactly one full set of 32 heads per query.
+    // All groupings use exactly one full set of 32 heads per query.
     const states = std.mem.bytesAsSlice(Heads(phase.heads), std.mem.sliceAsBytes(c.states[0..q.len]));
     std.debug.assert(states.len == q.len * (32 / phase.heads));
     @memset(states, .{});
@@ -546,13 +559,17 @@ test "both SIMD directions and a partial query tile match ordered single-query a
     for (input, want, 0..) |*x, *out, i| {
         for (x) |*v| v.* = rand.float(f32) * 2 - 1;
         var state: Attention = .{};
-        for (items[0 .. 65 + i]) |*p| state.add(x, &p.pair(L.kv, 0));
+        for (items[0 .. 65 + i]) |*p| {
+            var pair: Pair(L.kv) = undefined;
+            p.unpack(0, &pair);
+            state.add(x, &pair);
+        }
         state.finish(out, x);
     }
     var pool: Pool = .{ .io = std.testing.io };
     try pool.start(&.{ 65535, 65535 });
     defer pool.stop();
-    inline for (.{ 4, 8 }) |heads| inline for (.{ false, true }) |transpose| {
+    inline for (.{ 2, 4, 8 }) |heads| inline for (.{ false, true }) |transpose| {
         @memcpy(got, input);
         sweep(heads, transpose, &pool, Global, &items, 64, got, input, &.{});
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
@@ -564,6 +581,36 @@ test "both SIMD directions and a partial query tile match ordered single-query a
         sweep(heads, transpose, &pool, Global, items[64..], 0, got, input, states);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
     };
+}
+
+test "global attention at 32K preserves ordered results through a chunk boundary" {
+    const a = std.testing.allocator;
+    const items = try a.alloc(Global, 32768);
+    defer a.free(items);
+    var gen = std.Random.DefaultPrng.init(123);
+    const rand = gen.random();
+    var q: [2]Query = undefined;
+    for (&q) |*row| for (row) |*x| {
+        x.* = rand.float(f32) - 0.5;
+    };
+    var k: KV = undefined;
+    var v: KV = undefined;
+    for (&k, &v) |*x, *y| {
+        x.* = rand.float(f32) - 0.5;
+        y.* = rand.float(f32) - 0.5;
+    }
+    @memset(items, Global.init(&k, &v));
+    for (items) |*item| {
+        item.k[2].data[0] = rand.int(u8);
+        item.v[5].data[7] = rand.int(u8);
+    }
+    const gate = q;
+    var want = q;
+    sweep(4, false, null, Global, items, items.len - 2, &want, &gate, &.{});
+    var states: [2 * 16]Heads(2) = @splat(.{});
+    sweep(2, true, null, Global, items[0..L.window], L.window, &q, &.{}, &states);
+    sweep(2, true, null, Global, items[L.window..], items.len - L.window - 2, &q, &gate, &states);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&q));
 }
 
 test "staging sixteen local positions preserves the entire first window and the next tile" {
