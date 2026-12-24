@@ -41,6 +41,7 @@ reader: ?std.Thread = null,
 cancel: std.atomic.Value(bool) = .init(false),
 index: usize = 0,
 read_bytes: usize = 0,
+wait_ns: ?u64 = null,
 
 pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, budget: usize, draft: bool) !Weights {
     var w: Weights = .{ .io = io, .file = file, .packed_rows = packed_rows, .draft = draft };
@@ -312,11 +313,13 @@ pub fn take(w: *Weights, id: usize, offset: usize) ![]const u8 {
     if (w.isMapped(id)) return w.mapping.?.memory[s.start + offset .. s.end()];
     const slot = &w.slots[w.index % 2];
     const n = @min(s.len - offset, w.chunk(s));
+    const waiting = if (w.wait_ns != null) Io.Timestamp.now(w.io, .awake) else undefined;
     if (w.reader != null) {
         slot.ready.waitUncancelable(w.io);
         slot.ready.reset();
         if (slot.err) |err| return err;
     } else try L.readAt(w.io, w.file, s.start + offset, slot.bytes[0..n]);
+    if (w.wait_ns) |*ns| ns.* += @intCast(@max(0, waiting.untilNow(w.io, .awake).toNanoseconds()));
     w.read_bytes += n;
     return slot.bytes[0..n];
 }

@@ -332,13 +332,12 @@ fn pp512(fixture: Fixture, pool: *Pool, pick: Pick, batch: u16) i64 {
     return f.measure(pool, pick, true);
 }
 
-// Screen real batch sizes on rotating gate matrices. For every kernel
-// and batch, time its best row and SIMD tile on the full 512-token work.
-fn refinePrompt(h: *const Host, fixture: Fixture, pool: *Pool, plan: *Plan) void {
+// Keep one finalist per batch. At this point the short-prompt race
+// has not even exercised I8MM's large prompt kernels.
+fn finalists(h: *const Host, fixture: Fixture, pool: *Pool, plan: Plan) [batches.len]Pick {
     var f = fixture;
-    var best: i64 = std.math.maxInt(i64);
-    var candidate = plan.*;
-    for (batches) |batch| {
+    var picks: [batches.len]Pick = undefined;
+    for (batches, &picks) |batch, *pick| {
         f.batches = &.{batch};
         var finalist: Trial = .{};
         for (modes) |mode| {
@@ -347,33 +346,37 @@ fn refinePrompt(h: *const Host, fixture: Fixture, pool: *Pool, plan: *Plan) void
             const winner = f.screen(h, pool, plan.prompt.workers, mode) orelse continue;
             finalist.consider(winner.pick, pp512(f, pool, winner.pick, batch));
         }
-        const p = finalist.pick;
-        std.debug.print("  prefill {d}  {s}  {d} rows  {d} B  {d} us\n", .{ batch, @tagName(p.mode), p.rows, p.bytes, finalist.us });
-        if (finalist.us < best) {
-            best = finalist.us;
-            candidate.prompt.mode = p.mode;
-            candidate.prompt.rows = p.rows;
-            candidate.prompt.bytes = p.bytes;
-            candidate.batch = batch;
-        }
+        pick.* = finalist.pick;
+        pick.heads = plan.prompt.heads;
+        pick.transpose = plan.prompt.transpose;
     }
-    plan.* = candidate;
+    return picks;
 }
 
-// Recheck the short prompt winner against the full P-core, physical and
-// SMT groups. Hold this team and the shared layout fixed during refinement.
+// Compare the actual finalists on each team, in both batch orders.
+// This only nominates a schedule for the independent paired test.
 fn tunePrompt(io: Io, h: *const Host, fixture: Fixture, plan: *Plan) !void {
     const counts = [_]usize{ plan.prompt.workers, h.performance, h.threads() - h.smt, h.threads() };
+    var picks: [batches.len]Pick = undefined;
     var best: i64 = std.math.maxInt(i64);
+    var f = fixture;
+    f.once = true;
     for (counts, 0..) |workers, i| {
         if (std.mem.findScalar(usize, counts[0..i], workers) != null) continue;
         var pool: Pool = .{ .io = io };
         try pool.start(h.cores[0..workers]);
         defer pool.stop();
-        var pick = plan.prompt;
-        pick.workers = @intCast(workers);
-        for (batches) |b| {
-            const us = pp512(fixture, &pool, pick, b);
+        if (i == 0) picks = finalists(h, fixture, &pool, plan.*);
+        var times: [batches.len]i64 = undefined;
+        for (&picks) |*p| p.workers = @intCast(workers);
+        _ = pp512(f, &pool, picks[0], batches[0]);
+        for (batches, picks, &times) |b, p, *t| t.* = pp512(f, &pool, p, b);
+        for (0..batches.len) |idx| {
+            const j = batches.len - 1 - idx;
+            const b = batches[j];
+            const pick = picks[j];
+            const us = @divTrunc(times[j] + pp512(f, &pool, pick, b), 2);
+            std.debug.print("  prefill {d}  {s} × {d}  {d} rows  {d} B  {d} us\n", .{ b, @tagName(pick.mode), workers, pick.rows, pick.bytes, us });
             if (us < best) {
                 best = us;
                 plan.prompt = pick;
@@ -537,6 +540,23 @@ fn place(h: *const Host, pin: u8) void {
     if (pin == 1 or h.cores[0] == host.any) host.place(h.cores[0], false) else _ = h.unpin();
 }
 
+// Changing the file format needs both phases. If they disagree, use
+// the incumbent layout so either phase can still improve independently.
+fn layout(plan: Plan, decode: [2]Trial, prompt: [2]Trial) usize {
+    const old = @intFromBool(plan.decode.mode != .planar);
+    const other = 1 - old;
+    return if (decode[other].us < decode[old].us and prompt[other].us < prompt[old].us) other else old;
+}
+
+test "a split layout vote keeps independently tunable kernels" {
+    const plan = Plan.initial(&.{ .performance = 2, .page = 4096 });
+    const planar = [2]Trial{ .{ .us = 1 }, .{ .us = 2 } };
+    const striped = [2]Trial{ planar[1], planar[0] };
+    try std.testing.expectEqual(0, layout(plan, planar, planar));
+    try std.testing.expectEqual(1, layout(plan, striped, planar));
+    try std.testing.expectEqual(1, layout(plan, planar, striped));
+}
+
 fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: bool) !Plan {
     const a = init.arena.allocator();
     var f = try Fixture.init(a);
@@ -546,7 +566,7 @@ fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: boo
     const decode = try race(init.io, h, f, false, null);
     const prompt = try race(init.io, h, f, true, decode[0].pick.rows);
     // Screening only. The final comparison uses fresh measurements.
-    const which = @intFromBool(8 * decode[1].us + 3 * prompt[1].us < 8 * decode[0].us + 3 * prompt[0].us);
+    const which = layout(plan, decode, prompt);
     var candidate = Plan{ .decode = decode[which].pick.distance(plan.decode.prefetch), .prompt = prompt[which].pick };
     candidate.decode.heads = plan.decode.heads;
     candidate.decode.transpose = plan.decode.transpose;
@@ -554,12 +574,6 @@ fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: boo
     candidate.prompt.transpose = plan.prompt.transpose;
     f.packed_rows = candidate.decode.rows;
     try tunePrompt(init.io, h, f, &candidate);
-    {
-        var screening: Pool = .{ .io = init.io };
-        try screening.start(h.cores[0..candidate.prompt.workers]);
-        defer screening.stop();
-        refinePrompt(h, f, &screening, &candidate);
-    }
     std.debug.print("  candidates  {s} × {d}  {d} rows  {d} B  |  {s} × {d}  {d} rows  {d} B  batch {d}\n", .{
         @tagName(candidate.decode.mode), candidate.decode.workers, candidate.decode.rows, candidate.decode.bytes,
         @tagName(candidate.prompt.mode), candidate.prompt.workers, candidate.prompt.rows, candidate.prompt.bytes,
@@ -728,23 +742,38 @@ pub fn checkConfig(comptime t: type) void {
 }
 
 pub fn main(init: std.process.Init) !void {
+    return configure(init, false);
+}
+
+pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len < 3) return error.MissingPath;
+    if (frozen and args.len != 3) return error.FrozenTuning;
     for (args[3..]) |arg| if (!std.mem.eql(u8, arg, "--retune")) return error.UnknownOption;
     const h = Host.probe(init.io);
     var hash = std.hash.Wyhash.init(h.fingerprint());
     hash.update(@import("builtin").zig_version_string);
     const machine = hash.final();
-    hash = std.hash.Wyhash.init(machine);
-    inline for (.{ "tune.zig", "paired.zig", "host.zig", "pool.zig", "q4.zig", "attention.zig", "sampler.zig", "predictor.zig", "engine.zig", "layout.zig", "weights.zig" }) |name|
-        hash.update(@embedFile(name));
-    const key = hash.final();
     const path = try std.fmt.allocPrint(a, "{s}/muze-v1-{x}", .{ args[2], machine });
     const cwd = Io.Dir.cwd();
+    var buf: [@sizeOf(Cache) + 1]u8 = undefined;
+    const saved = Cache.read(cwd.readFile(init.io, path, &buf) catch "", &h, machine);
+    const key = if (frozen) blk: {
+        const c = saved orelse {
+            std.log.err("no compatible saved plan, run zig build first", .{});
+            return error.NoSavedPlan;
+        };
+        std.debug.print("Frozen ", .{});
+        break :blk c.source;
+    } else blk: {
+        hash = std.hash.Wyhash.init(machine);
+        inline for (.{ "tune.zig", "paired.zig", "host.zig", "pool.zig", "q4.zig", "attention.zig", "sampler.zig", "predictor.zig", "engine.zig", "layout.zig", "weights.zig" }) |name|
+            hash.update(@embedFile(name));
+        break :blk hash.final();
+    };
     const plan = blk: {
-        var buf: [@sizeOf(Cache) + 1]u8 = undefined;
-        const saved = Cache.read(cwd.readFile(init.io, path, &buf) catch "", &h, machine);
+        if (frozen) break :blk saved.?.plan;
         if (saved) |c| if (args.len == 3 and c.source == key) break :blk c.plan;
         std.debug.print("Tuning {s}, {d} performance + {d} efficiency cores, {d} SMT siblings, {d} MiB RAM\n", .{ @import("builtin").cpu.model.name, h.performance, h.efficiency, h.smt, h.ram >> 20 });
         std.debug.print("  baseline {s}  require {d}/{d} fresh blocks and lower total time\n", .{

@@ -4,7 +4,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.Optimize, "optimize", "Optimization mode") orelse .fast;
     const force = b.option(bool, "retune", "Repeat the kernel benchmark") orelse false;
+    const frozen = b.option(bool, "frozen", "Require and reuse this host's last plan without retuning") orelse false;
+    const filter = b.option([]const u8, "filter", "Run tests matching this substring");
     const test_step = b.step("test", "Run model and kernel tests");
+
+    if (frozen and (!target.query.isNative() or force)) {
+        const fail = b.addFail("-Dfrozen requires a native build without -Dretune");
+        b.getInstallStep().dependOn(&fail.step);
+        test_step.dependOn(&fail.step);
+        return;
+    }
     if (target.result.ptrBitWidth() != 64) {
         const fail = b.addFail("muze requires a 64-bit target");
         b.getInstallStep().dependOn(&fail.step);
@@ -12,11 +21,15 @@ pub fn build(b: *std.Build) void {
         return;
     }
     const config = if (target.query.isNative()) blk: {
-        const tune = b.addExecutable(.{ .name = "muze-tune", .use_llvm = true, .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tune.zig"),
-            .target = target,
-            .optimize = .fast,
-        }) });
+        const tune = b.addExecutable(.{
+            .name = "muze-tune",
+            .use_llvm = true,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(if (frozen) "src/frozen.zig" else "src/tune.zig"),
+                .target = target,
+                .optimize = if (frozen) .small else .fast,
+            }),
+        });
         const run = b.addRunArtifact(tune);
         run.has_side_effects = true;
         const output = run.addOutputFileArg2("tune_config.zig", .{});
@@ -28,7 +41,10 @@ pub fn build(b: *std.Build) void {
     } else b.path("src/cross.zig");
     b.getInstallStep().dependOn(&b.addInstallFile(config, "tune_config.zig").step);
 
-    const xet = b.dependency("xet", .{ .target = target, .optimize = optimize });
+    const xet = b.dependency("xet", .{
+        .target = target,
+        .optimize = optimize,
+    });
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .strip = optimize == .fast or optimize == .small,
@@ -36,9 +52,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     mod.addImport("xet", xet.module("xet"));
-    mod.addImport("tune", b.createModule(.{ .root_source_file = config }));
-    const exe = b.addExecutable(.{ .name = "muze", .root_module = mod, .use_llvm = true });
+    mod.addImport("tune", b.createModule(.{
+        .root_source_file = config,
+    }));
+    const exe = b.addExecutable(.{
+        .name = "muze",
+        .root_module = mod,
+        .use_llvm = true,
+    });
     b.installArtifact(exe);
-    const tests = b.addTest(.{ .root_module = mod, .use_llvm = true });
+    const tests = b.addTest(.{
+        .root_module = mod,
+        .use_llvm = true,
+        .filters = if (filter) |s| &.{s} else &.{},
+    });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }

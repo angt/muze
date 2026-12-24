@@ -96,18 +96,23 @@ pub fn flat(x: anytype) []f32 {
 }
 
 fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize, out: []f32) Pool.Job {
+    return projection(k, s, bytes, e.inputs[0..n], out, e.weights.stripes, e.weights.packed_rows);
+}
+
+pub fn projection(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []const q4.Input, out: []f32, stripes: bool, rows: usize) Pool.Job {
+    const n = inputs.len;
     // A cold slab can hold as few as one large physical tile. Split its
     // work across the pool even when the file was tuned for another host.
     const count = bytes.len / (k / 256 * 132);
-    const min_rows: usize = if (e.weights.stripes) 16 else 8;
+    const min_rows: usize = if (stripes) 16 else 8;
     const phase = tune.phase(n);
     var block = @max(min_rows, phase.rows);
     while (block > min_rows and block * phase.workers > count) block /= 2;
-    const tile = if (e.weights.stripes) null else L.tileRows(s.n, e.weights.packed_rows);
+    const tile = if (stripes) null else L.tileRows(s.n, rows);
     // Ranking passes the kernel a slice starting at the first row of a tile.
     if (s.kind == .head) block = @max(block, tile orelse 16);
-    if (n < tune.cutoff) return Pool.matrix(k, tune.decode.bytes, @field(Pool.Mode, tune.decode.mode), tune.prefetch, block, tile, bytes, e.inputs[0..n], out, s.n);
-    return Pool.matrix(k, tune.prompt.bytes, @field(Pool.Mode, tune.prompt.mode), 0, block, tile, bytes, e.inputs[0..n], out, s.n);
+    if (n < tune.cutoff) return Pool.matrix(k, tune.decode.bytes, @field(Pool.Mode, tune.decode.mode), tune.prefetch, block, tile, bytes, inputs, out, s.n);
+    return Pool.matrix(k, tune.prompt.bytes, @field(Pool.Mode, tune.prompt.mode), 0, block, tile, bytes, inputs, out, s.n);
 }
 
 fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void {

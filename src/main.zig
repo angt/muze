@@ -20,7 +20,7 @@ comptime {
 const usage =
     \\muze [options] PROMPT
     \\muze download
-    \\muze bench [pp512 tg128] [--runs N] [--csv] [--model FILE] [--ram MiB]
+    \\muze bench [CASE ... | chat | check] [--help]
     \\muze [--model FILE] --update | --repack
     \\
     \\  --model FILE  Local pack, created if absent (default muze.bin)
@@ -87,12 +87,7 @@ const Options = struct {
                         .@"--logits" => o.logits = value,
                         .@"--seed" => o.seed = try std.fmt.parseInt(u64, value, 10),
                         .@"--ram" => o.ram = @as(usize, try std.fmt.parseInt(u32, value, 10)) << 20,
-                        .@"-n" => {
-                            const k = std.ascii.endsWithIgnoreCase(value, "k");
-                            const digits = if (k) value[0 .. value.len - 1] else value;
-                            const n: usize = try std.fmt.parseInt(u32, digits, 10);
-                            o.count = if (k) n * 1024 else n;
-                        },
+                        .@"-n" => o.count = try L.tokenCount(value),
                         .@"--draft", .@"--lookup" => {
                             const width = try std.fmt.parseInt(u8, value, 10);
                             if (width == 1 or width > 16 or (width == 0 and key == .@"--draft")) return error.BadBlockSize;
@@ -150,14 +145,15 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 1 or std.mem.eql(u8, args[1], "--help")) return Io.File.stdout().writeStreamingAll(io, usage);
-    const bench = if (std.mem.eql(u8, args[1], "bench")) blk: {
+    if (std.mem.eql(u8, args[1], "bench")) {
         if (args.len == 3 and std.mem.eql(u8, args[2], "--help")) return Io.File.stdout().writeStreamingAll(io, Bench.usage);
-        break :blk Bench.parse(a, args[2..]) catch |err| {
+        const b = Bench.parse(a, args[2..]) catch |err| {
             std.debug.print("{s}", .{Bench.usage});
             return err;
         };
-    } else null;
-    const o = if (bench) |b| Options{ .file = b.model, .ram = b.ram } else Options.parse(args) catch |err| {
+        return b.run(a, io, generate);
+    }
+    const o = Options.parse(args) catch |err| {
         std.debug.print("{s}", .{usage});
         return err;
     };
@@ -177,11 +173,14 @@ pub fn main(init: std.process.Init) !void {
         draft = try Draft.init(a, io, df);
     }
     defer if (draft) |*d| d.map.destroy(io);
-    if (o.text == null and bench == null) return;
+    if (o.text == null) return;
     const file = try Io.Dir.cwd().openFile(io, o.file, .{});
     defer file.close(io);
     const head = try L.Header.read(io, file);
-    if (bench) |b| return b.run(a, io, file, head);
+    try generate(a, io, file, head, o, if (draft) |*d| d else null, null);
+}
+
+fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Options, draft: ?*Draft, trace: ?*Bench.Trace) !void {
     const t = blk: {
         const bytes = try std.heap.page_allocator.alloc(u8, head.tokenizer_len);
         defer std.heap.page_allocator.free(bytes);
@@ -216,8 +215,9 @@ pub fn main(init: std.process.Init) !void {
         io.random(std.mem.asBytes(&seed));
         break :blk seed;
     };
-    if (o.logits != null) e.dump = try std.heap.page_allocator.alloc(f32, L.vocab);
-    defer if (e.dump) |buffer| std.heap.page_allocator.free(buffer);
+    const dump = if (o.logits != null or (trace != null and trace.?.check)) try std.heap.page_allocator.alloc(f32, L.vocab) else null;
+    defer if (dump) |buffer| std.heap.page_allocator.free(buffer);
+    e.dump = dump;
     const mapped = e.weights.mapped;
     if (o.verbose) {
         if (head.stripes() != L.striped) std.debug.print("use --repack to switch to the tuned {s} layout\n", .{&L.pack_magic});
@@ -225,22 +225,26 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("prompt {d} tokens\n", .{ids.len});
         if (e.sampler.seed) |seed| std.debug.print("temperature 1.0  top-k 64  top-p 0.95  seed {d}\n", .{seed});
     }
+    if (trace) |b| b.start(&e, ids.len, ram);
+    // The serial check also exercises the prompt/decode KV boundary.
+    const split = trace != null and trace.?.check and o.lookup == 0;
     while (e.pos < ids.len) {
-        const end = @min(ids.len, e.pos + e.batch);
+        const limit = if (split and e.pos + 1 < ids.len) ids.len - 1 else ids.len;
+        const end = @min(limit, e.pos + e.batch);
         const block = ids[e.pos..end];
         try e.forward(block, if (end == ids.len) .{ .rank = 1 } else .none);
-        if (draft) |*d| d.record(&e, block.len);
+        if (trace) |b| b.result.prompt.passes += 1;
+        if (draft) |d| d.record(&e, block.len);
     }
+    e.dump = null;
     if (o.logits) |path| {
         const out = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
         defer out.close(io);
-        const scores = e.dump.?;
+        const scores = dump.?;
         if (@import("builtin").cpu.arch.endian() == .big) {
             for (std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(scores))) |*v| v.* = @byteSwap(v.*);
         }
         try out.writeStreamingAll(io, std.mem.sliceAsBytes(scores));
-        std.heap.page_allocator.free(scores);
-        e.dump = null;
     }
     var block: [16]u32 = undefined;
     var n: usize = 0;
@@ -261,8 +265,10 @@ pub fn main(init: std.process.Init) !void {
             const matched = i + 1 < available and id == block[i + 1];
             accepted += @intFromBool(matched);
             if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
-            if (id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom)) break :outer;
-            try Io.File.stdout().writeStreamingAll(io, t.pieces[id]);
+            const stop = id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom);
+            if (trace) |b| b.draw(&e, id, if (stop) null else t.pieces[id]);
+            if (stop) break :outer;
+            if (trace == null) try Io.File.stdout().writeStreamingAll(io, t.pieces[id]);
             n += 1;
             if (n == o.count) break :outer;
             if (predictor) |p| p.push(id);
@@ -274,7 +280,7 @@ pub fn main(init: std.process.Init) !void {
                     carry = e.sampler.pick(n, e.row(i + 1)).id;
                 if (e.pos > ids.len) {
                     e.pos -= available - (i + 1);
-                    if (draft) |*d| d.record(&e, i + 1);
+                    if (draft) |d| d.record(&e, i + 1);
                 }
                 block[0] = id;
                 break;
@@ -298,6 +304,7 @@ pub fn main(init: std.process.Init) !void {
         try e.forward(block[0..available], .{ .rank = available });
         if (auto) timing.record(e.weights.mapped, available, start.untilNow(io, .awake).toMicroseconds());
     }
+    if (trace) |b| return b.finish(&e, dump, passes, accepted, proposed);
     try Io.File.stdout().writeStreamingAll(io, "\n");
     if (o.verbose) {
         // The first draw comes from prefill. Count the stop decision, if any.

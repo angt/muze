@@ -1,0 +1,286 @@
+// Fixed Muse shapes. Construct inputs, touch memory and check results
+// outside the timed interval. No pack, tokenizer or network is involved.
+const std = @import("std");
+const Io = std.Io;
+const L = @import("layout.zig");
+const tune = @import("tune");
+const Engine = @import("engine.zig");
+const Pool = @import("pool.zig");
+const A = @import("attention.zig");
+const q4 = @import("q4.zig");
+const Sampler = @import("sampler.zig");
+const host = @import("host.zig");
+const Micro = @This();
+
+pub const Case = enum { read, quant, qkv, out, gate, down, head, local, global, layer, pair, prefill };
+
+pool: *Pool,
+a: std.mem.Allocator,
+random: std.Random,
+bytes: usize = 0,
+
+pub const Result = struct {
+    name: Case,
+    batch: usize,
+    payload_bytes: usize,
+    ns: []u64,
+    faults: usize,
+    hash: u64,
+};
+
+fn measure(m: *Micro, name: Case, batch: usize, times: []u64, task: anytype) !Result {
+    const io = m.pool.io;
+    try task.run();
+    const hash = try task.digest();
+    const before = host.pageIns();
+    for (times) |*ns| {
+        const start = Io.Timestamp.now(io, .awake);
+        try task.run();
+        const elapsed = start.untilNow(io, .awake).toNanoseconds();
+        if (elapsed <= 0) return error.InvalidClock;
+        ns.* = @intCast(elapsed);
+        if (try task.digest() != hash) return error.UnstableOutput;
+    }
+    return .{ .name = name, .batch = batch, .payload_bytes = m.bytes, .ns = times, .hash = hash, .faults = host.pageIns() -| before };
+}
+
+fn floats(random: std.Random, values: []f32) void {
+    for (values) |*v| v.* = @as(f32, @floatFromInt(random.int(i16))) / 32768;
+}
+
+fn digestValues(values: []const f32) !u64 {
+    for (values) |v| if (!std.math.isFinite(v)) return error.NonFiniteOutput;
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(values));
+}
+
+const Read = struct {
+    pool: *Pool,
+    job: Pool.Job,
+    const chunk = 64 << 10;
+
+    fn scan(j: *const Pool.Job, i: usize) void {
+        const V = @Vector(q4.width / 4, u32);
+        const vectors: *const [chunk / q4.width]V = @ptrCast(@alignCast(j.data.ptr + i * chunk));
+        var acc: [4]V = @splat(@splat(0));
+        for (0..vectors.len / acc.len) |n| {
+            inline for (&acc, 0..) |*x, k| x.* ^= vectors[acc.len * n + k];
+        }
+        j.out[i] = @bitCast(@reduce(.Xor, (acc[0] ^ acc[1]) ^ (acc[2] ^ acc[3])));
+    }
+
+    fn run(t: Read) !void {
+        t.pool.run(t.job);
+    }
+
+    fn digest(t: Read) !u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(t.job.out));
+    }
+};
+
+const Quant = struct {
+    src: []const Engine.Ffn,
+    dst: []q4.Input,
+
+    fn run(t: Quant) !void {
+        for (t.src, t.dst) |*v, *x| x.quantize(v);
+    }
+
+    fn digest(t: Quant) !u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (t.dst) |*x| {
+            h.update(std.mem.asBytes(&x.q));
+            h.update(std.mem.asBytes(&x.sums));
+            h.update(std.mem.asBytes(&x.scale));
+        }
+        return h.final();
+    }
+};
+
+fn attention(comptime T: type, comptime count: usize, m: *Micro, name: Case, times: []u64) !Result {
+    const Sweep = struct {
+        pool: *Pool,
+        items: []T,
+        input: A.Query,
+        gate: A.Query,
+        q: A.Query = undefined,
+
+        fn run(t: *@This()) !void {
+            t.q = t.input;
+            A.sweep(tune.decode.heads, tune.decode.transpose, t.pool, T, t.items, count - 1, @as(*[1]A.Query, &t.q), @as(*const [1]A.Query, &t.gate), &.{});
+        }
+
+        fn digest(t: *const @This()) !u64 {
+            return digestValues(&t.q);
+        }
+    };
+    const items = try m.a.alloc(T, count);
+    var task = Sweep{ .pool = m.pool, .items = items, .input = undefined, .gate = undefined };
+    floats(m.random, &task.input);
+    floats(m.random, &task.gate);
+    for (items) |*v| {
+        var k: A.KV = undefined;
+        var val: A.KV = undefined;
+        floats(m.random, &k);
+        floats(m.random, &val);
+        if (T == A.Global) {
+            v.* = A.Global.init(&k, &val);
+        } else for (&v.k, &v.v, k, val) |*key, *value, x, y| {
+            key.* = @truncate(@as(u32, @bitCast(x)) >> 16);
+            value.* = @truncate(@as(u32, @bitCast(y)) >> 16);
+        }
+    }
+    m.bytes = std.mem.sliceAsBytes(items).len;
+    return m.measure(name, 1, times, &task);
+}
+
+// Synthesize finite, signed weights in the actual file layout.
+fn matrix(m: *Micro, comptime id: usize, x: []const q4.Input, out: []f32) !Pool.Job {
+    const s = L.parts[id];
+    const len = if (s.kind == .head) L.f * L.h / 256 * 132 else s.len;
+    const data = try m.a.alignedAlloc(u8, .@"64", len);
+    m.bytes += len;
+    const param: q4.Param = .{ .scale = 0.00390625, .offset = -7.5 };
+    if (L.striped) {
+        for (std.mem.bytesAsSlice(q4.Stripe, data)) |*g| {
+            m.random.bytes(std.mem.asBytes(&g.codes));
+            g.scale = @splat(param.scale);
+            g.offset = @splat(param.offset);
+        }
+    } else {
+        const codes = L.tileRows(s.n, L.rows) * (s.k / 256) * 128;
+        const step = codes / 128 * 132;
+        var off: usize = 0;
+        while (off < data.len) : (off += step) {
+            const tile = data[off..][0..step];
+            m.random.bytes(tile[0..codes]);
+            @memset(std.mem.bytesAsSlice(q4.Param, @as([]align(2) u8, @alignCast(tile[codes..]))), param);
+        }
+    }
+    return Engine.projection(s.k, s, data, x, out, L.striped, L.rows);
+}
+
+const Projection = struct {
+    pool: *Pool,
+    jobs: [8]Pool.Job = undefined,
+    first: usize,
+    end: usize,
+    inputs: []q4.Input,
+    out: []f32,
+    top: []Sampler.Top = &.{},
+
+    fn run(t: *Projection) !void {
+        if (t.top.len != 0) {
+            for (t.top) |*top| top.* = .{ .limit = Sampler.k };
+            t.pool.run(t.jobs[0]);
+            for (t.top[1..]) |*top| t.top[0].merge(top);
+            return t.top[0].sort();
+        }
+        if (t.first == 0) t.pool.runMany(t.jobs[0..4]);
+        if (t.first <= 4 and t.end > 4) t.pool.run(t.jobs[4]);
+        if (t.first <= 5 and t.end > 5) {
+            var gate = t.jobs[5];
+            var up = t.jobs[6];
+            gate.up = &up;
+            var i: usize = 0;
+            while (i < t.inputs.len) : (i += gate.x.len) {
+                gate.x = t.inputs[i..][0..gate.x.len];
+                up.x = gate.x;
+                gate.out = t.jobs[5].out[i * L.f ..];
+                up.out = t.jobs[6].out[i * L.f ..];
+                t.pool.run(gate);
+            }
+        }
+        if (t.end == 8) t.pool.run(t.jobs[7]);
+    }
+
+    fn digest(t: *const Projection) !u64 {
+        if (t.top.len == 0) return digestValues(t.out);
+        for (&t.top[0].items) |e| if (!std.math.isFinite(e.raw)) return error.NonFiniteOutput;
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&t.top[0].items));
+    }
+};
+
+pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result {
+    // Each case has an independent stream, including when run alone.
+    var gen = std.Random.DefaultPrng.init(42);
+    var m = Micro{ .a = a, .pool = pool, .random = gen.random() };
+    const batch = switch (name) {
+        .pair => 2,
+        .prefill => tune.prefill,
+        else => @as(usize, 1),
+    };
+    pool.use(tune.phase(batch).workers);
+    switch (name) {
+        .read => {
+            m.bytes = 128 << 20;
+            const data = try a.alignedAlloc(u8, .@"64", m.bytes);
+            m.random.bytes(data);
+            const n = data.len / Read.chunk;
+            const job = Pool.Job{ .count = n, .kernel = Read.scan, .data = data, .out = try a.alloc(f32, n), .stride = 1 };
+            return m.measure(name, 1, times, Read{ .pool = pool, .job = job });
+        },
+        .quant => {
+            const src = try a.alloc(Engine.Ffn, 64);
+            floats(m.random, Engine.flat(src));
+            m.bytes = std.mem.sliceAsBytes(src).len;
+            return m.measure(name, 1, times, Quant{ .src = src, .dst = try a.alloc(q4.Input, src.len) });
+        },
+        .local => return attention(A.Local, L.window, &m, name, times),
+        .global => return attention(A.Global, 32768, &m, name, times),
+        else => {},
+    }
+    const n = if (name == .prefill) L.max_prefill else batch;
+    const inputs = try a.alloc(q4.Input, n);
+    for (inputs) |*x| {
+        var values: Engine.Ffn = undefined;
+        floats(m.random, &values);
+        x.quantize(&values);
+    }
+    const x = inputs[0..batch];
+    // Measure the eight projections in file order using fixed inputs.
+    // A pair shares precisely the same synthetic weights as a single.
+    gen = std.Random.DefaultPrng.init(43);
+    const first, const end = switch (name) {
+        .qkv => [2]usize{ 0, 4 },
+        .out => [2]usize{ 4, 5 },
+        .gate, .prefill => [2]usize{ 5, 7 },
+        .down => [2]usize{ 7, 8 },
+        .layer, .pair => [2]usize{ 0, 8 },
+        .head => [2]usize{ 0, 0 },
+        else => unreachable,
+    };
+    const base = comptime L.base(0) + 1;
+    var size: usize = 0;
+    for (L.parts[base + first .. base + end]) |s| size += s.n;
+    const out = try a.alloc(f32, n * size);
+    var t = Projection{ .pool = pool, .inputs = inputs, .out = out, .first = first, .end = end };
+    var off: usize = 0;
+    inline for (0..8) |i| {
+        if (first <= i and i < end) {
+            const len = n * L.parts[base + i].n;
+            t.jobs[i] = try m.matrix(base + i, x, out[off..][0..len]);
+            off += len;
+        }
+    }
+    if (name == .head) {
+        t.top = try a.alloc(Sampler.Top, tune.decode.workers);
+        t.jobs[0] = try m.matrix(L.last + 1, x, out);
+        t.jobs[0].head = .{ .partial = t.top, .first = 0, .dump = null };
+    }
+    m.bytes *= n / batch;
+    return m.measure(name, batch, times, &t);
+}
+
+test "parallel read observes each word once" {
+    var data: [Read.chunk]u8 align(64) = @splat(0);
+    data[0] = 3;
+    data[data.len - 4] = 7;
+    var out: [1]f32 = undefined;
+    Read.scan(&.{ .count = 1, .data = &data, .kernel = Read.scan, .stride = 1, .out = &out }, 0);
+    try std.testing.expectEqual(std.mem.nativeToLittle(u32, 4), @as(u32, @bitCast(out[0])));
+}
+
+test "kernel digest rejects non-finite projections" {
+    try std.testing.expectError(error.NonFiniteOutput, digestValues(&.{std.math.inf(f32)}));
+    try std.testing.expectError(error.NonFiniteOutput, digestValues(&.{std.math.nan(f32)}));
+}

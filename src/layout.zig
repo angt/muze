@@ -10,6 +10,14 @@ pub const vocab = 202048;
 pub const layers = 52;
 pub const max_prefill = 512;
 pub const limit = 1 << 20;
+
+pub fn tokenCount(value: []const u8) !usize {
+    const k = std.ascii.endsWithIgnoreCase(value, "k");
+    const digits = if (k) value[0 .. value.len - 1] else value;
+    const n: usize = try std.fmt.parseInt(u32, digits, 10);
+    return if (k) n * 1024 else n;
+}
+
 pub const window = 2048;
 pub const rows = tune.decode.rows;
 pub const striped = tune.stripes;
