@@ -20,7 +20,8 @@ comptime {
 const usage =
     \\muze [options] PROMPT
     \\muze download
-    \\muze bench [CASE ... | chat | check] [--help]
+    \\muze bench [CASE ... | chat] [--help]
+    \\muze check [--help]
     \\muze [--model FILE] --update | --repack
     \\
     \\  --model FILE  Local pack, created if absent (default muze.bin)
@@ -145,10 +146,15 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 1 or std.mem.eql(u8, args[1], "--help")) return Io.File.stdout().writeStreamingAll(io, usage);
-    if (std.mem.eql(u8, args[1], "bench")) {
-        if (args.len == 3 and std.mem.eql(u8, args[2], "--help")) return Io.File.stdout().writeStreamingAll(io, Bench.usage);
-        const b = Bench.parse(a, args[2..]) catch |err| {
-            std.debug.print("{s}", .{Bench.usage});
+    const bench = std.mem.eql(u8, args[1], "bench");
+    if (bench or std.mem.eql(u8, args[1], "check")) {
+        const sub = if (bench) args[2..] else args[1..];
+        const check = sub.len != 0 and std.mem.eql(u8, sub[0], "check");
+        const help = if (check) Bench.check_usage else Bench.usage;
+        const options = if (check) sub[1..] else sub;
+        if (options.len == 1 and std.mem.eql(u8, options[0], "--help")) return Io.File.stdout().writeStreamingAll(io, help);
+        const b = Bench.parse(a, sub) catch |err| {
+            std.debug.print("{s}", .{help});
             return err;
         };
         return b.run(a, io, generate);

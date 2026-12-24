@@ -15,6 +15,9 @@ const widths = [_]u8{ 16, 32, 64 };
 
 const blocks = [_]u8{ 8, 16, 32, 64, 128 };
 
+pub const phase_header = "\nphase   kernel   workers  rows  SIMD  local  global  long\n";
+pub const phase_row = "{s:<6}  {s:<7}  {d:7}  {d:4}  {d:2} B  {d:4}{s:1}  {d:5}{s:1}  {d:3}{s}\n";
+
 const groups = [_]u8{ 2, 4, 8 };
 const Heads = extern struct {
     heads: u8 = 4,
@@ -72,12 +75,19 @@ const Pick = extern struct {
             try w.print(", .{s} = .{{ .heads = {d}, .transpose = {} }}", .{ field, s.heads, s.transpose != 0 });
         }
         try w.writeAll(" };\n");
-        std.debug.print("{s}  {s}  {d} workers  {d} rows  {d} B", .{ name, @tagName(p.mode), p.workers, p.rows, p.bytes });
-        inline for (.{ "local", "global", "long" }) |field| {
-            const s = @field(a, field);
-            std.debug.print("  {s} {d}{s}", .{ field, s.heads, if (s.transpose != 0) "T" else "" });
-        }
-        std.debug.print("\n", .{});
+        std.debug.print(phase_row, .{
+            name,
+            @tagName(p.mode),
+            p.workers,
+            p.rows,
+            p.bytes,
+            a.local.heads,
+            if (a.local.transpose != 0) "T" else "",
+            a.global.heads,
+            if (a.global.transpose != 0) "T" else "",
+            a.long.heads,
+            if (a.long.transpose != 0) "T" else "",
+        });
     }
 };
 
@@ -335,7 +345,7 @@ fn tunePrefetch(io: Io, h: *const Host, f: Fixture, pick: Pick) !Trial {
             times[j] = us;
         } else {
             const avg = @divTrunc(times[j] + us, 2);
-            std.debug.print("  prefetch {d}  {d} us\n", .{ p.prefetch, avg });
+            std.debug.print("  prefetch {d}  {d:7} us\n", .{ p.prefetch, avg });
             best.consider(p, avg);
         }
     }
@@ -413,7 +423,7 @@ fn tunePrompt(io: Io, h: *const Host, fixture: Fixture, plan: *Plan) !void {
             const b = batches[j];
             const pick = picks[j];
             const us = @divTrunc(times[j] + pp512(f, &pool, pick, b), 2);
-            std.debug.print("  prefill {d}  {s} × {d}  {d} rows  {d} B  {d} us\n", .{ b, @tagName(pick.mode), workers, pick.rows, pick.bytes, us });
+            std.debug.print("  prefill {d:3}  {s:<7} × {d:3}  {d:3} rows  {d:2} B  {d:7} us\n", .{ b, @tagName(pick.mode), workers, pick.rows, pick.bytes, us });
             if (us < best) {
                 best = us;
                 plan.prompt = pick;
@@ -517,14 +527,14 @@ fn tuneLookup(tests: *Paired, a: std.mem.Allocator, fixture: Fixture, pool: *Poo
             const old = p.verify_us[index];
             if (!stable or Predictor.tier(Predictor.Timing.premium(old[0], old[1])) == Predictor.tier(price)) {
                 us.* = old;
-                std.debug.print("  lookup @{d}  [{d}, {d}]/1000  keep\n", .{ pos, lo, hi });
+                std.debug.print("  lookup @{d:<5}  [{d:3}, {d:3}]/1000  keep\n", .{ pos, lo, hi });
                 continue;
             }
         }
         const single = @max(1, @divTrunc(median(&singles) * (L.layers / 4), 2));
         us[0] = std.math.lossyCast(u32, single);
         us[1] = std.math.lossyCast(u32, single + @divTrunc(single * price, 1000));
-        std.debug.print("  lookup @{d}  [{d}, {d}]/1000  {s}\n", .{ pos, lo, hi, if (stable) "stable" else "upper bound" });
+        std.debug.print("  lookup @{d:<5}  [{d:3}, {d:3}]/1000  {s}\n", .{ pos, lo, hi, if (stable) "stable" else "upper bound" });
     }
     return result;
 }
@@ -920,6 +930,7 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     const affinity = if (h.cores[0] == host.any) "" else if (plan.pin == 1) "  main pinned" else "  main unpinned";
     std.debug.print("plan {x}  MUSE15Q{d}  prefill {d}  switch at {d} tokens  prefetch {d}{s}\n", .{ plan.id(0), @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff, plan.decode.prefetch, affinity });
     std.debug.print("lookup  single/pair {d}/{d} us at 256, {d}/{d} us at 32K\n", .{ plan.verify_us[0][0], plan.verify_us[0][1], plan.verify_us[1][0], plan.verify_us[1][1] });
+    std.debug.print(phase_header, .{});
     try plan.decode.emit(&w.writer, "decode");
     try plan.pairPick().emit(&w.writer, "pair");
     try plan.prompt.emit(&w.writer, "prompt");

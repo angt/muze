@@ -3,6 +3,7 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const L = @import("layout.zig");
 const tune = @import("tune");
+const Tuner = @import("tune.zig");
 const Engine = @import("engine.zig");
 const host = @import("host.zig");
 const Micro = @import("micro.zig");
@@ -12,7 +13,7 @@ const Str = []const u8;
 
 pub const usage = std.fmt.comptimePrint(
     \\muze bench [CASE ...] [--runs N] [--json]
-    \\muze bench chat|check [--prompt TEXT] [-n N] [--seed N] [--ram MiB] [--model FILE]
+    \\muze bench chat [--prompt TEXT] [-n N] [--seed N] [--ram MiB] [--model FILE]
     \\muze bench --compare FILE [--model FILE]
     \\
     \\Offline by default. Name kernels or run the standard suite.
@@ -26,15 +27,33 @@ pub const usage = std.fmt.comptimePrint(
     \\  Optional cases for 2 and 16 queries at 2K local and 32K global
     \\    local_pair  global_pair  local_prompt  global_prompt
     \\
-    \\Use a local pack for chat or check. Run 'muze download' first.
-    \\  chat   sample a reply (seed 42, limit 16, auto lookup or --lookup 0|2)
-    \\  check  compare split/whole first logits and serial/paired IDs and text
+    \\Chat uses a local model. Run 'muze download' first.
+    \\Use --lookup 0|2 to override auto lookup. Defaults to seed 42 and 16 tokens.
+    \\Use 'muze check' to verify generation.
     \\
-    \\--runs N  Repeat kernels (default {d}) or sessions (default 1)
-    \\--json    Write a replayable report including the prompt and sampled IDs
-    \\--compare FILE  Replay a saved report and check outputs
+    \\--runs N        Repeat kernels (default {d}) or sessions (default 1)
+    \\--json          Write a report including the prompt and sampled IDs for chat
+    \\--compare FILE  Replay a saved report and verify outputs
     \\
 , .{@import("paired.zig").count});
+
+pub const check_usage =
+    \\muze check [--prompt TEXT] [-n N] [--seed N] [--ram MiB] [--model FILE]
+    \\muze check --compare FILE [--model FILE]
+    \\
+    \\Compare first logits for split and whole prompts, then token IDs and text
+    \\for serial and paired generation. Run 'muze download' first.
+    \\
+    \\-n N            Maximum new tokens (minimum 3, default 16)
+    \\--prompt TEXT   Use a custom prompt
+    \\--seed N        Sampling seed (default 42)
+    \\--ram MiB       Memory budget (default auto)
+    \\--model FILE    Local model (default muze.bin)
+    \\--runs N        Repeat both checks (default 1)
+    \\--json          Write a report including the prompt and sampled IDs
+    \\--compare FILE  Replay a saved check and verify outputs
+    \\
+;
 
 const Mode = enum { micro, chat, check };
 const all = std.enums.values(Micro.Case)[0..@backingInt(Micro.Case.local_pair)];
@@ -85,7 +104,7 @@ pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
     }
     const cases = try a.alloc(Micro.Case, args.len);
     var n: usize = 0;
-    var configured = i != 0;
+    var configured = s.mode == .chat;
     var model = false;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -361,12 +380,21 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
     try w.print("{s}   {s}   plan {x}   prefetch {d}   switch {d}   batch {d}\n", .{
         r.cpu, r.pack, r.plan orelse 0, r.prefetch, r.cutoff, r.prefill,
     });
+    try w.writeAll(Tuner.phase_header);
     inline for (.{ "decode", "pair", "prompt" }) |name| {
         const p = @field(r, name);
         const mode = if (std.mem.eql(u8, r.pack, "MUSE15Q1")) "planar" else p.mode;
-        try w.print("{s:<8} {s}   {d} workers   {d} rows   {d} B   local {d}{s}   global {d}{s}   long {d}{s}\n", .{
-            name,                              mode,                         p.workers,      p.rows,                              p.bytes,
-            p.heads,                           if (p.transpose) "T" else "", p.global.heads, if (p.global.transpose) "T" else "", p.long.heads,
+        try w.print(Tuner.phase_row, .{
+            name,
+            mode,
+            p.workers,
+            p.rows,
+            p.bytes,
+            p.heads,
+            if (p.transpose) "T" else "",
+            p.global.heads,
+            if (p.global.transpose) "T" else "",
+            p.long.heads,
             if (p.long.transpose) "T" else "",
         });
     }
@@ -382,7 +410,9 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
 
 fn delta(w: *Io.Writer, old: f64, new: f64) !void {
     const change = 100 * (old / new - 1);
-    try w.print(" {s}{d:.2}%", .{ if (change >= 0) "+" else "", change });
+    var buf: [32]u8 = undefined;
+    const value = std.fmt.bufPrint(&buf, "{s}{d:.2}%", .{ if (change >= 0) "+" else "", change }) catch unreachable;
+    try w.print("{s:>9}", .{value});
 }
 
 fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writer) !void {
@@ -394,8 +424,8 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
     const rank = trim(r.settings.runs, results.len);
     if (w) |out| {
         try out.print("\nOffline kernels   {d} samples after warmup   GB/s uses input payload\n", .{r.settings.runs});
-        try out.writeAll("case          batch   median us    IQR %     GB/s    faults");
-        if (base != null) try out.writeAll("    speed vs saved   median bounds");
+        try out.writeAll("case           batch   median us    IQR %     GB/s    faults");
+        if (base != null) try out.writeAll("      speed  median bounds");
         try out.writeByte('\n');
     }
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -406,7 +436,7 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
         k.* = try Micro.run(arena.allocator(), &pool, name, ns);
         if (w) |out| {
             const now = Stats.from(ns, rank);
-            try out.print("{s:<13} {d:5} {d:11.2} {d:8.1} {d:8.2} {d:9}", .{
+            try out.print("{s:<13}  {d:5}  {d:10.2}  {d:7.1}  {d:7.2}  {d:8}", .{
                 @tagName(name), k.batch, now.mid / 1000, now.spread, number(k.payload_bytes) / now.mid, k.faults,
             });
             if (base) |old| {
@@ -417,7 +447,7 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
                     return error.OutputChanged;
                 }
                 const was = Stats.from(prev.ns, rank);
-                try out.writeAll("   ");
+                try out.writeAll("  ");
                 try delta(out, was.mid, now.mid);
                 if (prev.faults != 0 or k.faults != 0) {
                     try out.writeAll("  paging");
@@ -443,7 +473,7 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
     const draws = s.ids.len - 1;
     const rate = number(draws) * 1e9 / number(s.decode.ns);
     const lookup = if (s.lookup == null) "auto" else if (s.lookup == 0) "off" else "pair";
-    try w.print("\nlookup {s}   {d} prompt tokens   batch {d} -> {d}   budget {d} MiB\n", .{
+    try w.print("\nlookup {s:<4}   {d} prompt tokens   batch {d} -> {d}   budget {d} MiB\n", .{
         lookup, s.prompt_tokens, s.batch, s.final_batch, s.budget >> 20,
     });
     try w.print("First draw {d:.1} ms   {d:.2} prompt tok/s   ", .{ number(s.prompt.ns) / 1e6, number(s.prompt_tokens) * 1e9 / number(s.prompt.ns) });
@@ -454,10 +484,10 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
             rate, draws, s.accepted, s.proposed, if (s.stopped) "   stopped" else "",
         });
     }
-    try w.writeAll("phase    passes         ms   mapped MiB start/low/end    read MiB   wait ms    KV MiB   faults\n");
+    try w.writeAll("phase   passes         ms  mapped MiB start/low/end   read MiB   wait ms    KV MiB    faults\n");
     inline for (.{ "prompt", "decode" }) |name| {
         const p = @field(s, name);
-        try w.print("{s:<7} {d:7} {d:10.1}   {d:7}/{d:6}/{d:6} {d:11.1} {d:9.1} {d:9.1} {d:8}\n", .{
+        try w.print("{s:<6}  {d:6}  {d:9.1}  {d:8}/{d:7}/{d:7}  {d:9.1}  {d:8.1}  {d:8.1}  {d:8}\n", .{
             name,                         p.passes,                number(p.ns) / 1e6,          p.start >> 20, p.low >> 20, p.end >> 20,
             number(p.streamed) / 1048576, number(p.wait_ns) / 1e6, number(p.kv_read) / 1048576, p.faults,
         });
@@ -465,10 +495,10 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
     try w.print("Output {x}", .{s.text_hash});
     if (s.logits_hash) |hash| try w.print("   logits {x}", .{hash});
     if (old) |prev| {
-        try w.writeAll("   prompt");
+        try w.writeAll("   prompt ");
         try delta(w, number(prev.prompt.ns), number(s.prompt.ns));
         if (draws > 0) {
-            try w.writeAll("   decode");
+            try w.writeAll("   decode ");
             try delta(w, number(prev.decode.ns), number(s.decode.ns));
         }
         if (s.prompt.storage() or prev.prompt.storage() or s.decode.storage() or prev.decode.storage()) {
@@ -550,6 +580,7 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !
     const machine = h.fingerprint();
     const base = if (b.compare) |path| try Report.load(a, io, path, machine) else null;
     const settings = if (base) |old| old.settings else b.settings;
+    if (b.settings.mode == .check and settings.mode != .check) return error.ExpectedCheckReport;
     var report = Report{ .version = 1, .host_id = machine, .settings = settings };
     if (b.json or base != null) report.executable = executableId(io);
     var buf: [4096]u8 = undefined;
@@ -589,6 +620,12 @@ test "bench is offline by default and separates chat from kernel options" {
     try std.testing.expectError(error.MissingValue, parse(a, &.{"--compare"}));
     try std.testing.expectError(error.CompareReplaysSettings, parse(a, &.{ "read", "--compare", "x" }));
     try std.testing.expectError(error.CheckNeedsThreeTokens, parse(a, &.{ "check", "-n", "2" }));
+    const check = try parse(a, &.{ "check", "--runs", "2", "--json" });
+    try std.testing.expect(check.json and check.settings.sessions() == 4);
+    const replay = try parse(a, &.{ "check", "--compare", "saved.json" });
+    try std.testing.expectEqualStrings("saved.json", replay.compare.?);
+    try std.testing.expectError(error.CompareReplaysSettings, parse(a, &.{ "check", "-n", "4", "--compare", "x" }));
+    try std.testing.expectError(error.InvalidLookup, parse(a, &.{ "check", "--lookup", "0" }));
 }
 
 test "bench bounds widen with more comparisons and samples stay ordered in the report" {

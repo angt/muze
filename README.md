@@ -51,7 +51,8 @@ zig build
 ./zig-out/bin/muze "Write a haiku about snow."
 ```
 
-Benchmarks: `muze bench --help`. Tests: `zig build test`.
+Use `muze bench` for offline benchmarks, `muze check` to verify generation
+with a local model and `zig build test` to run the test suite.
 
 [muse-glimmer]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4
 [zig]: https://ziglang.org/download/#release-0.17.1

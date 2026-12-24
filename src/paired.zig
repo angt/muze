@@ -88,7 +88,7 @@ pub fn measure(p: *Paired, io: std.Io, check: Check, trial: anytype) ?Series {
         s.* = block(trial, order & 1);
         order >>= 1;
         if (@min(s[0], s[1]) <= 0 or host.pageIns() != faults) {
-            std.debug.print("  {s}  inconclusive (clock or page-ins)\n", .{@tagName(check)});
+            std.debug.print("  {s:<16}  inconclusive (clock or page-ins)\n", .{@tagName(check)});
             return null;
         }
     }
@@ -121,7 +121,7 @@ pub fn faster(p: *Paired, io: std.Io, check: Check, trial: anytype) bool {
     const r = score(p.measure(io, check, trial) orelse return false);
     const delta = 100 * @as(f64, @floatFromInt(r.new - r.old)) / @as(f64, @floatFromInt(r.old));
     const verdict = if (r.passed()) "wins" else if (r.losses >= needed and r.new > r.old) "keep (slower)" else "keep (inconclusive)";
-    std.debug.print("  {s}  {d}/{d} faster  time {d:.2}%  {s}\n", .{
+    std.debug.print("  {s:<16}  {d:2}/{d} faster  time {d:7.2}%  {s}\n", .{
         @tagName(check), r.wins, count, delta, verdict,
     });
     return r.passed();
