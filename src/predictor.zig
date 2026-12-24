@@ -3,6 +3,15 @@ const std = @import("std");
 const Predictor = @This();
 pub const contexts = [_]usize{ 256, 32768 };
 
+// Price in thousandths of one single-token pass. These are the two
+// cold-start priors used below, before any history has been scored.
+pub fn tier(price: i64) enum { weak, strong, learned, off } {
+    if (price * 16 < 1000) return .weak;
+    if (price < 500) return .strong;
+    if (price < 1000) return .learned;
+    return .off;
+}
+
 // High hash bits select a slot. A tag collision can only waste a proposal.
 const Entry = packed struct(u32) { tag: u12 = 0, token: u18 = 0, strength: u2 = 0 };
 
@@ -17,7 +26,10 @@ const Score = struct {
 
     fn useful(s: Score, price: u16, strong: bool) bool {
         // A one-token match seen once needs evidence before we use it.
-        if (s.count == 0) return strong and price < 500;
+        if (s.count == 0) return strong and switch (tier(price)) {
+            .weak, .strong => true,
+            else => false,
+        };
         return @as(u32, @popCount(s.hits)) * 1000 > price * (s.count + 1);
     }
 };
@@ -87,7 +99,7 @@ pub fn propose(p: *Predictor, block: []u32, carry: ?u32, price: ?u16) usize {
         }
         const s = p.fallback;
         if (s.count < 16) {
-            if (cost * 16 >= 1000) return 1;
+            if (tier(cost) != .weak) return 1;
         } else if (s.hits & 0xffff == 0 or !s.useful(cost, false)) {
             p.fallback = .{};
             p.pause = 15;
@@ -155,7 +167,7 @@ pub const Timing = struct {
         return premium(base, base + extra);
     }
 
-    fn premium(single: u64, pair: u64) u16 {
+    pub fn premium(single: u64, pair: u64) u16 {
         if (single == 0 or pair >= 2 * single) return 1000;
         return @intCast(((pair -| single) * 1000 + single - 1) / single);
     }

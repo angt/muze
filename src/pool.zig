@@ -81,7 +81,7 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptim
     const reuse = switch (mode) {
         .stripe2, .masked, .ahead => 2,
         .stripe8 => 8,
-        .stripe4, .half4, .mm4, .planar => 4,
+        .stripe4, .half4, .mm4, .mm8, .mm8_16, .mm8_32, .mm8_128, .planar => 4,
         _ => unreachable,
     };
     const row_bytes = k / 256 * 132;
@@ -103,10 +103,18 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptim
             const first = i * j.block;
             const end = @min(first + j.block, j.data.len / row_bytes);
             const groups = std.mem.bytesAsSlice(q4.Stripe, @as([]align(2) const u8, @alignCast(j.data)));
+            var done: usize = 0;
+            const tokens_per_tile = comptime mode.mm8Tokens();
+            if (tokens_per_tile != 0 and j.x.len >= q4.min_prefill) {
+                const lo = first / 16 * (k / 256);
+                const hi = end / 16 * (k / 256);
+                done = q4.Stripe.mm8(k, tokens_per_tile, groups[lo..hi], j.x, j.out[first..], j.stride);
+                if (done == j.x.len) return;
+            }
             var row = first;
             while (row < end) : (row += 16) {
                 const stripe = groups[row / 16 * (k / 256) ..][0 .. k / 256];
-                var b: usize = 0;
+                var b: usize = done;
                 inline for (.{ 8, 4, 2, 1 }) |batch| {
                     if (batch > reuse) continue;
                     while (b + batch <= j.x.len) : (b += batch)

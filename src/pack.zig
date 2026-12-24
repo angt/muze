@@ -345,7 +345,9 @@ test "striped and planar kernels agree across a half-full final job" {
     defer a.free(striped);
     const back = try a.alignedAlloc(u8, .@"64", size);
     defer a.free(back);
-    const inputs = try a.alloc(q4.Input, 15);
+    // Two blocks of eight-token tiles and a 4/2/1 tail on I8MM.
+    const tokens = if (q4.i8mm) 128 + 8 + 7 else 15;
+    const inputs = try a.alloc(q4.Input, tokens);
     defer a.free(inputs);
     for (inputs, 0..) |*x, b| {
         var row: [k]f32 = undefined;
@@ -355,8 +357,8 @@ test "striped and planar kernels agree across a half-full final job" {
     var pool: Pool = .{ .io = std.testing.io };
     try pool.start(&.{ 65535, 65535 });
     defer pool.stop();
-    var y: [rows * 15]f32 = undefined;
-    var z: [rows * 15]f32 = undefined;
+    var y: [rows * tokens]f32 = undefined;
+    var z: [rows * tokens]f32 = undefined;
     for ([_]usize{ 8, 64 }) |tile| {
         for (planar, 0..) |*v, i| v.* = @truncate(i * 83 + i / 37);
         const groups = tile * (k / 256);

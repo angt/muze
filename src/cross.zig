@@ -1,5 +1,6 @@
 // A cross build cannot benchmark the destination or pin its threads.
 const std = @import("std");
+pub const plan_id: ?u64 = null;
 pub const page = std.heap.page_size_min;
 pub const ram = 0;
 pub const slab = 4 << 20;

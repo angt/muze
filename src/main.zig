@@ -14,6 +14,7 @@ const Str = []const u8;
 
 comptime {
     if (@bitSizeOf(usize) != 64) @compileError("muze requires a 64-bit target");
+    @import("tune.zig").checkConfig(tune);
 }
 
 const usage =

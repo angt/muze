@@ -121,7 +121,9 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header
     if (b.csv) {
         try w.writeAll("test,runs,ms,tok_s,sd_tok_s,workers,batch,mapped_bytes,streamed_bytes,kv_read_bytes,cpu,pack,rows,vector_bytes,budget_bytes,mode,heads,transpose\n");
     } else {
-        try w.print("Muse Glimmer 1.5 30B INT4   {s}   {d}/{d} workers (decode/prefill)   {s}\n\n", .{ cpu, tune.decode.workers, tune.prompt.workers, &head.magic });
+        try w.print("Muse Glimmer 1.5 30B INT4   {s}   {d}/{d} workers (decode/prefill)   {s}", .{ cpu, tune.decode.workers, tune.prompt.workers, &head.magic });
+        if (tune.plan_id) |id| try w.print("   plan {x}", .{id});
+        try w.writeAll("\n\n");
         try w.writeAll("test        runs         ms       tok/s        sd    mapped MiB    stream MiB\n");
     }
     try w.flush();

@@ -6,6 +6,7 @@ const cpu = @import("builtin").cpu;
 pub const Param = extern struct { scale: f16, offset: f16 };
 pub const Code = [128]u8;
 pub const max_k = 19968;
+pub const min_prefill = 32;
 const Vec = @Vector(16, f32);
 pub const Input = struct {
     q: [max_k]i8 align(64),
@@ -128,7 +129,23 @@ pub const Mode = enum(u8) {
     mm4,
     masked,
     ahead,
+    mm8,
+    mm8_16,
+    mm8_32,
+    mm8_128,
     _,
+
+    // Tokens sharing an unpacked weight tile. Keep the original mm8 name
+    // for the 64-token block so existing tuning files still work.
+    pub fn mm8Tokens(mode: Mode) usize {
+        return switch (mode) {
+            .mm8_16 => 16,
+            .mm8_32 => 32,
+            .mm8 => 64,
+            .mm8_128 => 128,
+            else => 0,
+        };
+    }
 
     pub fn prefetches(mode: Mode) []const u8 {
         return switch (mode) {
@@ -145,7 +162,7 @@ pub const Mode = enum(u8) {
             .stripe8 => n == 64,
             .mm4 => i8mm and n == 16,
             .masked => (n == 32 and vnni256) or (n == 64 and wide),
-            _ => false,
+            else => mode.mm8Tokens() != 0 and i8mm and n == 16,
         };
     }
 };
@@ -215,6 +232,114 @@ pub const Stripe = extern struct {
                 inline for (0..2) |z| out[b * stride + start + z * 4 ..][0..4].* = sums[b][z] * @as(V, @splat(x[b].scale));
             }
         }
+    }
+
+    // SMMLA consumes two contiguous rows of eight bytes per operand.
+    // Keep eight rows in four pairs, in the order used by the inner loop.
+    const Tile = [32][4]@Vector(16, i8);
+    const F4 = @Vector(4, f32);
+    const Panel8 = [4][4]F4;
+
+    fn activations(tile: *Tile, x: []const Input, g: usize) void {
+        inline for (0..4) |p| {
+            for (0..16) |i| {
+                const k = g * 256 + i * 16;
+                const a: @Vector(2, u64) = @bitCast(@as(@Vector(16, i8), x[2 * p].q[k..][0..16].*));
+                const b: @Vector(2, u64) = @bitCast(@as(@Vector(16, i8), x[2 * p + 1].q[k..][0..16].*));
+                tile[2 * i][p] = @bitCast(@shuffle(u64, a, b, [_]i32{ 0, -1 }));
+                tile[2 * i + 1][p] = @bitCast(@shuffle(u64, a, b, [_]i32{ 1, -2 }));
+            }
+        }
+    }
+
+    fn weights(group: *const Stripe, tile: *Tile, side: usize) void {
+        const B = @Vector(16, u8);
+        for (0..16) |i| {
+            inline for (0..2) |z| {
+                const off = side * 32 + z * 16;
+                const a: @Vector(4, u32) = @bitCast(@as(B, group.codes[2 * i][off..][0..16].*));
+                const b: @Vector(4, u32) = @bitCast(@as(B, group.codes[2 * i + 1][off..][0..16].*));
+                inline for (0..2) |p| {
+                    const w: B = @bitCast(@shuffle(u32, a, b, if (p == 0) [_]i32{ 0, -1, 1, -2 } else [_]i32{ 2, -3, 3, -4 }));
+                    tile[i][2 * z + p] = @bitCast(w & @as(B, @splat(15)));
+                    tile[i + 16][2 * z + p] = @bitCast(w >> @splat(4));
+                }
+            }
+        }
+    }
+
+    fn dup(x: *const [4]f16, comptime lane: usize) F4 {
+        const v: F4 = @floatCast(@as(@Vector(4, f16), x.*));
+        return @shuffle(f32, v, undefined, [_]i32{ lane, lane + 1, lane, lane + 1 });
+    }
+
+    // Keep each 2x2 result in SMMLA order until the last group. Duplicate
+    // the two row parameters and token sums to match those four lanes.
+    fn mul8(x: *const Tile, w: *const Tile, group: *const Stripe, side: usize, sums: *const [8]f32, y: *Panel8) void {
+        const I = @Vector(4, i32);
+        var acc: [4][4]I = @splat(@splat(@splat(0)));
+        for (x, w) |a, b| {
+            inline for (0..4) |r| {
+                inline for (0..4) |c| acc[r][c] = @"llvm.aarch64.neon.smmla.v4i32.v16i8"(acc[r][c], a[r], b[c]);
+            }
+        }
+        inline for (0..4) |c| {
+            const col = side * 8 + c / 2 * 4;
+            const scale = dup(group.scale[col..][0..4], c % 2 * 2);
+            const offset = dup(group.offset[col..][0..4], c % 2 * 2);
+            inline for (0..4) |r| {
+                const sum: F4 = .{ sums[2 * r], sums[2 * r], sums[2 * r + 1], sums[2 * r + 1] };
+                const val = @mulAdd(F4, offset, sum, @floatFromInt(acc[r][c]));
+                y[r][c] = @mulAdd(F4, val, scale, y[r][c]);
+            }
+        }
+    }
+
+    // A job covers at most 128 rows. Only the selected token block and
+    // its partial sums occupy worker-local scratch.
+    pub noinline fn mm8(comptime k: usize, comptime tokens: usize, groups: []const Stripe, inputs: []const Input, out: []f32, stride: usize) usize {
+        const count = k / 256;
+        const halves = groups.len / count * 2;
+        var tiles: [tokens / 8]Tile = undefined;
+        var partial: [128 / 8 * tiles.len]Panel8 = undefined;
+        std.debug.assert(halves <= 128 / 8);
+        var sums: [tiles.len][8]f32 = undefined;
+        var b: usize = 0;
+        while (b + 8 <= inputs.len) {
+            const batch = tiles[0..@min(tiles.len, (inputs.len - b) / 8)];
+            @memset(partial[0 .. batch.len * halves], @splat(@splat(@splat(0))));
+            for (0..count) |g| {
+                for (batch, 0..) |*tile, i| {
+                    const x = inputs[b + 8 * i ..][0..8];
+                    activations(tile, x, g);
+                    for (&sums[i], x) |*s, *t| s.* = t.sums[g];
+                }
+                for (0..halves) |side| {
+                    const group = &groups[side / 2 * count + g];
+                    var w: Tile = undefined;
+                    group.weights(&w, side % 2);
+                    for (batch, 0..) |*tile, i| {
+                        mul8(tile, &w, group, side % 2, &sums[i], &partial[side * batch.len + i]);
+                    }
+                }
+            }
+            for (0..halves) |side| {
+                for (0..batch.len) |i| {
+                    const block = &partial[side * batch.len + i];
+                    inline for (0..8) |j| {
+                        const t = b + 8 * i + j;
+                        inline for (0..2) |z| {
+                            const a = block[j / 2][2 * z];
+                            const c = block[j / 2][2 * z + 1];
+                            const d = @shuffle(f32, a, c, if (j % 2 == 0) [_]i32{ 0, 1, -1, -2 } else [_]i32{ 2, 3, -3, -4 });
+                            out[t * stride + side * 8 + z * 4 ..][0..4].* = d * @as(F4, @splat(inputs[t].scale));
+                        }
+                    }
+                }
+            }
+            b += batch.len * 8;
+        }
+        return b;
     }
 
     inline fn wordDot(comptime n: usize, acc: @Vector(n / 4, i32), w: @Vector(n, u8), x: *const [16]i8, comptime lane: usize) @Vector(n / 4, i32) {
