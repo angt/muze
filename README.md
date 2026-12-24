@@ -4,38 +4,34 @@
 
 # muze
 
-Run [Meta Muse Glimmer 1.5 30B INT4][muse-glimmer] locally on your CPU.
-No GPU required.
+Run [Meta Muse Glimmer 1.5 30B INT4][muse-glimmer] locally on CPU.
 
 ## Quick start
 
-You need [Zig 0.17.1](https://ziglang.org/download/#release-0.17.1) and
-about 14.4 GB of free disk space for the model.
-
-Run these commands in a terminal on the computer where you'll use muze.
-The first build can take a few minutes as muze tunes itself for your CPU.
+Needs about 14.4 GB of free disk space for the model. The installer
+downloads [Zig 0.17.1][zig] if it is missing.
 
 ```sh
-git clone https://github.com/angt/muze.git
-cd muze
-zig build
-./zig-out/bin/muze "Write a haiku about snow."
+curl angt.github.io/muze/install.sh | sh
+muze "Write a haiku about snow."
 ```
 
-The first run downloads the model from Hugging Face and saves it as
-`muze.bin` in the current directory. After that, you can run muze offline
-from the same directory.
+The installer builds muze into `~/.local/bin`. This takes a few minutes
+as muze tunes itself for the CPU. If it reports that `~/.local/bin` is
+missing from `PATH`, add it and open a new terminal.
 
-Replace the text in quotes with your own prompt. For longer replies,
-use `-n` to raise the default limit of 32 tokens. For example, `-n 32K`
-allows up to 32,768 new tokens. The model can finish earlier.
+The first run downloads the model from Hugging Face into `muze.bin` in
+the current directory. Later runs work offline from that directory.
+
+`-n` raises the token limit, 32 by default; `-n 32K` allows up to 32,768
+new tokens. The model can stop earlier.
 
 ```sh
-./zig-out/bin/muze -n 128 "Why do snowflakes have six sides?"
+muze -n 128 "Why do snowflakes have six sides?"
 ```
 
-Use `./zig-out/bin/muze download` to download the model ahead of time
-or `./zig-out/bin/muze --help` to see all options.
+`muze download` fetches the model ahead of time. `muze --help` lists all
+options.
 
 ## Memory
 
@@ -46,13 +42,25 @@ disk. Use `--ram MiB` to set a budget or `--ram 0` to stream all weights.
 ## Benchmark
 
 ```sh
-./zig-out/bin/muze bench
-./zig-out/bin/muze bench pp512 tg128 --runs 5
+muze bench
+muze bench pp512 tg128 --runs 5
 ```
 
 Mapped MiB counts the weights accessed through the mapping per pass.
 Stream MiB counts explicit reads per run. macOS also reports page-ins
 and sustained throughput when the measured runs fault in pages.
+
+## From source
+
+muze needs [Zig 0.17.1][zig]. The first build can take a few minutes as
+muze tunes itself for the CPU.
+
+```sh
+git clone https://github.com/angt/muze.git
+cd muze
+zig build
+./zig-out/bin/muze "Write a haiku about snow."
+```
 
 ## Test
 
@@ -61,3 +69,4 @@ zig build test
 ```
 
 [muse-glimmer]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4
+[zig]: https://ziglang.org/download/#release-0.17.1
