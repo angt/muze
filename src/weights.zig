@@ -48,16 +48,18 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, bud
     errdefer w.deinit();
     w.split(budget);
     if (w.cold > 1 or w.hot_head) {
-        // One view from byte zero also covers sparse embedding lookups and
-        // avoids nonzero section offsets on Windows. Only touch hot ranges.
-        const end = if (w.hot_head or w.cold == L.parts.len) try file.length(io) else L.parts[w.cold - 1].end();
+        // One view from byte zero covers sparse embedding lookups and
+        // avoids nonzero section offsets on Windows. Reserve the whole
+        // file so a later pass can restore a full mapping after memory
+        // frees, without touching pages outside the hot range.
+        const end = try file.length(io);
         w.mapping = try map(Io.Threaded.global_single_threaded.io(), file, end);
         if (w.mapping == null) {
             w.split(0);
         } else {
-            // A near-fit scan already has a view covering the vocabulary.
-            // Prefix-only mappings can recover up to their original extent.
-            w.restore = @min(scan_bytes, end - begin);
+            // A near-fit scan maps the vocabulary as well. The virtual view
+            // lets any prefix mapping grow once the memory budget allows it.
+            w.restore = @min(scan_bytes, end -| begin);
         }
     }
     if (w.cold < L.parts.len) try w.streaming(a);
@@ -191,7 +193,7 @@ pub fn report(w: *const Weights, planned: usize, label: []const u8) void {
 // Try once per session, between passes. Require normal memory pressure
 // and space for the whole target including KV, draft and both slabs.
 fn recover(w: *Weights, plan: host.Plan, fixed: usize) void {
-    if (w.restore <= w.mapped or @min(plan.file_limit, plan.budget) < w.restore + fixed + 2 * slab) return;
+    if (w.restore <= w.mapped or !plan.fits(fixed, w.restore +| fixed +| 2 * slab)) return;
     w.split(w.restore);
     if (os == .macos and w.cold == L.parts.len) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
     w.restore = 0;
@@ -352,6 +354,32 @@ test "M3 page-ins shrink a thrashing scan but keep a stable partial mapping" {
     const reduced = adjusted(full, 0, 13_352_791 * 16384 / 16);
     try std.testing.expect(reduced < full and reduced >= partial);
     try std.testing.expect(adjusted(full, full / 3, 0) <= full * 2 / 3);
+}
+
+test "recover expands a prefix mapping to the full scan when the file limit allows" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "expand", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, head.end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cold = scan_bytes - (2 << 30);
+    var w = try init(arena.allocator(), io, file, 128, cold, false);
+    defer w.deinit();
+    if (w.mapping == null) return error.SkipZigTest;
+    try std.testing.expect(!w.hot_head and w.outputs == 0 and !w.isMapped(L.last + 1));
+    try std.testing.expect(w.mapped < scan_bytes);
+    const fixed = 64 << 20;
+    const need = scan_bytes + fixed + 2 * slab;
+    var plan = host.Plan{ .available = fixed, .budget = fixed, .file_limit = need - 1 };
+    w.recover(plan, fixed);
+    try std.testing.expect(w.mapped < scan_bytes);
+    plan.file_limit = need;
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(scan_bytes, w.mapped);
+    try std.testing.expect(w.isMapped(L.last + 1));
 }
 
 test "a near-fit scan can recover once without reallocating the reader" {

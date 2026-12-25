@@ -91,9 +91,13 @@ pub const Plan = struct {
 
     // Grow only a read-only mapping that eliminates all streaming. The
     // KV and draft must still fit the original budget.
+    pub fn fits(p: Plan, fixed: usize, full: usize) bool {
+        return fixed <= p.budget and full <= p.file_limit;
+    }
+
     pub fn withWeights(p: Plan, fixed: usize, weights: usize) usize {
         const full = fixed + weights;
-        if (fixed <= p.budget and full <= p.file_limit) return @max(full, p.budget);
+        if (p.fits(fixed, full)) return @max(full, p.budget);
         return p.budget;
     }
 };
