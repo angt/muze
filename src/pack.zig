@@ -369,15 +369,14 @@ test "striped and planar kernels agree across a half-full final job" {
         transpose(true, planar, striped, k, tile);
         transpose(false, back, striped, k, tile);
         try std.testing.expectEqualSlices(u8, planar, back);
-        inline for (.{ 16, 32, 64 }) |width| {
-            if (width > q4.width) continue;
+        inline for (std.enums.values(q4.Dot)) |path| {
             inline for (std.enums.values(Pool.Mode)) |mode| {
-                if (comptime mode == .planar or !mode.supports(width)) continue;
+                if (comptime mode == .planar or !path.supports(mode)) continue;
                 inline for (comptime mode.prefetches()) |ahead| {
                     @memset(&z, std.math.nan(f32));
                     pool.runMany(&.{
-                        Pool.matrix(k, width, mode, ahead, 32, tile, planar, inputs, &y, rows),
-                        Pool.matrix(k, width, mode, ahead, 128, null, striped, inputs, &z, rows),
+                        Pool.matrix(k, path, mode, ahead, 32, tile, planar, inputs, &y, rows),
+                        Pool.matrix(k, path, mode, ahead, 128, null, striped, inputs, &z, rows),
                     });
                     try std.testing.expectEqualSlices(f32, &y, &z);
                 }
@@ -475,11 +474,11 @@ test "fused vocabulary selection and logit export match full rows with a short t
     var pool: Pool = .{ .io = std.testing.io };
     try pool.start(&.{ 65535, 65535, 65535 });
     defer pool.stop();
-    pool.run(Pool.matrix(L.h, q4.width, .stripe4, 0, 128, 64, planar, inputs, full, rows));
+    pool.run(Pool.matrix(L.h, comptime q4.Dot.native(q4.width), .stripe4, 0, 128, 64, planar, inputs, full, rows));
     for ([_]bool{ false, true }) |striped| {
         for (partial) |*top| top.* = .{ .limit = Sampler.k };
         @memset(dump, std.math.nan(f32));
-        var job = Pool.matrix(L.h, q4.width, .stripe4, 0, 128, if (striped) null else 64, if (striped) stripes else planar, inputs, &.{}, rows);
+        var job = Pool.matrix(L.h, comptime q4.Dot.native(q4.width), .stripe4, 0, 128, if (striped) null else 64, if (striped) stripes else planar, inputs, &.{}, rows);
         job.head = .{ .partial = partial, .first = 0, .dump = dump };
         pool.run(job);
         for (dump, full[0..rows]) |got, raw| try std.testing.expectEqual(Sampler.cap(raw), got);

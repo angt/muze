@@ -8,6 +8,7 @@ const Pool = @import("pool.zig");
 const Sampler = @import("sampler.zig");
 const q4 = @import("q4.zig");
 const host = @import("host.zig");
+const Schedule = @import("schedule.zig");
 const Engine = @This();
 
 pub const State = [L.h]f32;
@@ -78,7 +79,7 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
         .features = try a.alloc(Feature, if (draft) n else 0),
         .batch = if (hot) @min(tune.prefill, n) else n,
     };
-    try e.pool.startSplit(&tune.cores, @min(tune.decode.workers, tune.prompt.workers));
+    try Schedule.start(&e.pool, tune);
     e.cache.pool = &e.pool;
     // A streaming reader without a spare CPU inherits the caller's mask.
     if (tune.reader != host.any or @import("builtin").os.tag == .macos or weights.cold == L.parts.len)
@@ -99,20 +100,34 @@ fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize,
     return projection(k, s, bytes, e.inputs[0..n], out, e.weights.stripes, e.weights.packed_rows);
 }
 
+fn phaseIndex(n: usize) usize {
+    return if (n == 2) 1 else if (n < tune.cutoff) 0 else 2;
+}
+
 pub fn projection(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []const q4.Input, out: []f32, stripes: bool, rows: usize) Pool.Job {
-    const n = inputs.len;
-    // A cold slab can hold as few as one large physical tile. Split its
-    // work across the pool even when the file was tuned for another host.
-    const count = bytes.len / (k / 256 * 132);
-    const min_rows: usize = if (stripes) 16 else 8;
-    const phase = tune.phase(n);
-    var block = @max(min_rows, phase.rows);
-    while (block > min_rows and block * phase.workers > count) block /= 2;
     const tile = if (stripes) null else L.tileRows(s.n, rows);
-    // Ranking passes the kernel a slice starting at the first row of a tile.
-    if (s.kind == .head) block = @max(block, tile orelse 16);
-    if (n < tune.cutoff) return Pool.matrix(k, tune.decode.bytes, @field(Pool.Mode, tune.decode.mode), tune.prefetch, block, tile, bytes, inputs, out, s.n);
-    return Pool.matrix(k, tune.prompt.bytes, @field(Pool.Mode, tune.prompt.mode), 0, block, tile, bytes, inputs, out, s.n);
+    const stage = Schedule.Stage.from(s.kind);
+    const n = inputs.len;
+    inline for (.{ tune.decode, tune.pair, tune.prompt }, .{ tune.prefetch, if (tune.cutoff == 2) 0 else tune.prefetch, 0 }, 0..) |phase, distance, i| if (phaseIndex(n) == i) {
+        const base = comptime Schedule.Kernel.configured(phase, distance);
+        const profile = comptime Schedule.Profile.from(phase);
+        inline for (Schedule.stages) |kind| {
+            if (comptime (kind == .down and k != L.f) or (kind == .out and k != L.q) or (kind != .down and kind != .out and k != L.h)) continue;
+            if (stage == kind) {
+                const kernel = comptime profile.get(kind, base);
+                return kernel.job(k, kind == .head, kernel.rows, kernel.workers, tile, bytes, inputs, out, s.n);
+            }
+        }
+        unreachable;
+    };
+    unreachable;
+}
+
+pub fn headWorkers(n: usize) usize {
+    inline for (.{ tune.decode, tune.pair, tune.prompt }, 0..) |p, i| {
+        if (phaseIndex(n) == i) return comptime Schedule.Profile.from(p).get(.head, Schedule.Kernel.configured(p, 0)).workers;
+    }
+    unreachable;
 }
 
 fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void {
@@ -280,8 +295,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
 pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
     const id = L.last + 1;
     const s = L.parts[id];
-    const workers = tune.phase(n).workers;
-    e.pool.use(workers);
+    const workers = headWorkers(n);
     const partial = e.partial[0 .. n * workers];
     for (partial) |*top| top.* = .{ .limit = limit };
     var off: usize = 0;

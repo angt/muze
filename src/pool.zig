@@ -19,6 +19,7 @@ pub const Job = struct {
     out: []f32,
     stride: usize,
     count: usize,
+    workers: u8 = 0,
     kernel: Kernel,
     up: ?*const Job = null,
     gate: ?[]f32 = null,
@@ -77,7 +78,7 @@ pub fn swiglu(gate: []f32, up: []const f32) void {
 pub const Mode = q4.Mode;
 
 // row_tile describes the planar Q1 file. Q2 always uses 16-row stripes.
-pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptime ahead: usize, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
+pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, comptime ahead: usize, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
     const reuse = switch (mode) {
         .stripe2, .masked, .ahead => 2,
         .stripe8 => 8,
@@ -94,7 +95,7 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptim
                 var b: usize = 0;
                 inline for (.{ 4, 2, 1 }) |batch| {
                     while (b + batch <= j.x.len) : (b += batch)
-                        panel.mul(n, batch, j.x[b..], j.out[b * j.stride + first ..], j.stride);
+                        panel.mul(path, batch, j.x[b..], j.out[b * j.stride + first ..], j.stride);
                 }
                 first += panel.codes.len;
             }
@@ -118,7 +119,7 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptim
                 inline for (.{ 8, 4, 2, 1 }) |batch| {
                     if (batch > reuse) continue;
                     while (b + batch <= j.x.len) : (b += batch)
-                        q4.Stripe.mul(stripe, n, batch, mode, ahead, j.x[b..], j.out[b * j.stride + row ..], j.stride);
+                        q4.Stripe.mul(stripe, path, batch, mode, ahead, j.x[b..], j.out[b * j.stride + row ..], j.stride);
                 }
             }
         }
@@ -130,10 +131,10 @@ pub fn matrix(comptime k: usize, comptime n: usize, comptime mode: Mode, comptim
 io: Io,
 threads: [host.max_workers - 1]std.Thread = undefined,
 running: u32 = 0,
-shared: u32 = 0,
+ends: [host.max_workers]u8 = @splat(0),
 active: u32 = 0,
 jobs: []const Job = &.{},
-epoch: [2]Counter align(128) = @splat(.init(0)),
+epoch: [host.max_workers]Counter align(128) = @splat(.init(0)),
 next: Counter align(128) = .init(0),
 pending: Counter align(128) = .init(0),
 
@@ -141,31 +142,40 @@ pub fn start(p: *Pool, cores: []const u16) !void {
     try p.startSplit(cores, cores.len);
 }
 
-// Both phases share the first group. Workers needed by only the larger
-// phase sleep on a separate epoch and never enter the smaller barrier.
 pub fn startSplit(p: *Pool, cores: []const u16, small: usize) !void {
-    std.debug.assert(small > 0 and small <= cores.len);
-    p.shared = @intCast(small - 1);
+    try p.startTeams(cores, &.{small});
+}
+
+// Each selected prefix has a wake boundary. Unused cores stay asleep.
+pub fn startTeams(p: *Pool, cores: []const u16, teams: []const usize) !void {
+    std.debug.assert(cores.len > 0 and cores.len <= host.max_workers);
     errdefer p.stop();
+    var group: usize = 0;
     for (cores[1..], 1..) |id, slot| {
-        const epoch = &p.epoch[@intFromBool(slot >= small)];
-        p.threads[p.running] = try std.Thread.spawn(.{}, worker, .{ p, id, slot, epoch });
+        if (std.mem.findScalar(usize, teams, slot) != null) group += 1;
+        p.threads[p.running] = try std.Thread.spawn(.{}, worker, .{ p, id, slot, &p.epoch[group] });
         p.running += 1;
+        p.ends[group] = @intCast(p.running);
     }
     p.active = p.running;
 }
 
 pub fn use(p: *Pool, workers: usize) void {
-    std.debug.assert(workers == p.shared + 1 or workers == p.running + 1);
+    std.debug.assert(workers > 0 and workers <= p.running + 1);
+    std.debug.assert(workers == 1 or std.mem.findScalar(u8, &p.ends, @intCast(workers - 1)) != null);
     p.active = @intCast(workers - 1);
 }
 
 fn signal(p: *Pool, n: u32) void {
-    const common = @min(n, p.shared);
-    for (&p.epoch, [_]u32{ common, n - common }) |*epoch, count| {
-        if (count == 0) continue;
-        _ = epoch.fetchAdd(1, .release);
-        p.io.futexWake(u32, &epoch.raw, count);
+    var prev: u32 = 0;
+    for (&p.epoch, &p.ends) |*epoch, end| {
+        if (prev == n) return;
+        std.debug.assert(end <= n);
+        if (end != 0) {
+            _ = epoch.fetchAdd(1, .release);
+            p.io.futexWake(u32, &epoch.raw, end - prev);
+        }
+        prev = end;
     }
 }
 
@@ -233,15 +243,16 @@ pub fn run(p: *Pool, j: Job) void {
 // Independent projections sharing one input can use the same wake/barrier.
 pub fn runMany(p: *Pool, jobs: []const Job) void {
     std.debug.assert(jobs.len != 0);
-    if (p.active == 0 or (jobs.len == 1 and jobs[0].count == 1)) {
+    const active = if (jobs[0].workers != 0) jobs[0].workers - 1 else p.active;
+    if (active == 0 or (jobs.len == 1 and jobs[0].count == 1)) {
         for (jobs) |*j| for (0..j.count) |i| j.execute(i, 0);
         return;
     }
     p.jobs = jobs;
     p.next.store(0, .monotonic);
-    p.pending.store(p.active, .monotonic);
-    p.signal(p.active);
-    var left = p.active;
+    p.pending.store(active, .monotonic);
+    p.signal(active);
+    var left = active;
     p.work(0);
     while (left != 0) left = p.awaitChange(&p.pending, left);
 }
@@ -262,7 +273,7 @@ test "a streamed up slab only gates its own rows including a short last job" {
     }
     var gate: [stride * 2]f32 = @splat(2);
     var up: [stride * 2]f32 = @splat(0);
-    var task = matrix(6656, q4.width, .stripe2, 0, 32, null, data, x, up[16..], stride);
+    var task = matrix(6656, comptime q4.Dot.native(q4.width), .stripe2, 0, 32, null, data, x, up[16..], stride);
     task.gate = gate[16..];
     var p: Pool = .{ .io = std.testing.io };
     p.run(task);
@@ -295,4 +306,25 @@ test "phase switches leave the extra workers asleep and join them on stop" {
         }
         for (counts) |count| try std.testing.expectEqual(200, count);
     }
+}
+
+test "job teams wake only the requested prefix and preserve the phase team" {
+    const Task = struct {
+        fn run(j: *const Job, i: usize) void {
+            j.out[i] += 1;
+        }
+    };
+    var pool: Pool = .{ .io = std.testing.io };
+    try pool.startTeams(&@as([6]u16, @splat(host.any)), &.{ 4, 2, 1, 2 });
+    defer pool.stop();
+    pool.use(4);
+    var out: [31]f32 = @splat(0);
+    for (0..100) |_| {
+        for ([_]u8{ 6, 1, 2, 0 }) |workers| {
+            const last = pool.epoch[3].load(.acquire);
+            pool.run(.{ .data = &.{}, .out = &out, .stride = 0, .count = out.len, .kernel = Task.run, .workers = workers });
+            try std.testing.expectEqual(last + @as(u32, @intFromBool(workers == 6)), pool.epoch[3].load(.acquire));
+        }
+    }
+    for (out) |v| try std.testing.expectEqual(400, v);
 }

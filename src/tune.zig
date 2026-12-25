@@ -10,13 +10,17 @@ const A = @import("attention.zig");
 const L = @import("layout.zig");
 const Paired = @import("paired.zig");
 const Mode = Pool.Mode;
+const Schedule = @import("schedule.zig");
+const Kernel = Schedule.Kernel;
+const Profile = Schedule.Profile;
+const Stage = Schedule.Stage;
 const modes = std.enums.values(Mode);
 const widths = [_]u8{ 16, 32, 64 };
 
 const blocks = [_]u8{ 8, 16, 32, 64, 128 };
 
-pub const phase_header = "\nphase   kernel   workers  rows  SIMD  local  global  long\n";
-pub const phase_row = "{s:<6}  {s:<7}  {d:7}  {d:4}  {d:2} B  {d:4}{s:1}  {d:5}{s:1}  {d:3}{s}\n";
+pub const phase_header = "\nphase   kernel    ISA        workers  rows  SIMD  local  global  long\n";
+pub const phase_row = "{s:<6}  {s:<8}  {s:<9}  {d:7}  {d:4}  {d:2} B  {d:4}{s:1}  {d:5}{s:1}  {d:3}{s}\n";
 
 const groups = [_]u8{ 2, 4, 8 };
 const Heads = extern struct {
@@ -65,19 +69,31 @@ const Pick = extern struct {
         return (p.mode == .planar or p.rows >= 16) and p.mode.supports(p.bytes);
     }
 
-    fn emit(p: Pick, w: *Io.Writer, name: []const u8) !void {
+    fn kernel(p: Pick) Kernel {
+        return .{ .dot = q4.Dot.native(p.bytes), .mode = p.mode, .workers = p.workers, .rows = p.rows, .prefetch = p.prefetch };
+    }
+
+    fn emit(p: Pick, w: *Io.Writer, name: []const u8, profile: Profile) !void {
         // Keep a stripe kernel for an existing Q2 file if the build picked Q1.
         const mode: Mode = if (p.mode != .planar) p.mode else if (p.bytes == 64) .stripe4 else .stripe2;
         const a = p.attention;
-        try w.print("pub const {s}: Phase = .{{ .workers = {d}, .rows = {d}, .bytes = {d}, .mode = \"{s}\", .heads = {d}, .transpose = {}", .{ name, p.workers, p.rows, p.bytes, @tagName(mode), a.local.heads, a.local.transpose != 0 });
+        try w.print("pub const {s}: Phase = .{{ .workers = {d}, .rows = {d}, .bytes = {d}, .mode = \"{s}\", .isa = \"{s}\", .heads = {d}, .transpose = {}", .{ name, p.workers, p.rows, p.bytes, @tagName(mode), p.kernel().isa(std.mem.eql(u8, name, "pair")), a.local.heads, a.local.transpose != 0 });
         inline for (.{ "global", "long" }) |field| {
             const s = @field(a, field);
             try w.print(", .{s} = .{{ .heads = {d}, .transpose = {} }}", .{ field, s.heads, s.transpose != 0 });
+        }
+        if (!std.meta.eql(profile, Profile{})) {
+            try w.writeAll(", .jobs = .{");
+            for (profile.jobs) |j| {
+                if (j.workers == 0) try w.writeAll(".{},") else try w.print(".{{ .isa = \"{s}\", .mode = \"{s}\", .workers = {d}, .rows = {d}, .prefetch = {d} }},", .{ @tagName(j.dot), @tagName(j.mode), j.workers, j.rows, j.prefetch });
+            }
+            try w.print("}}, .teams = .{{ {d}, {d}, {d} }}", .{ profile.teams[0], profile.teams[1], profile.teams[2] });
         }
         try w.writeAll(" };\n");
         std.debug.print(phase_row, .{
             name,
             @tagName(p.mode),
+            p.kernel().isa(std.mem.eql(u8, name, "pair")),
             p.workers,
             p.rows,
             p.bytes,
@@ -88,6 +104,10 @@ const Pick = extern struct {
             a.long.heads,
             if (a.long.transpose != 0) "T" else "",
         });
+        var buf: [1024]u8 = undefined;
+        var line = Io.Writer.fixed(&buf);
+        try profile.print(&line);
+        std.debug.print("{s}", .{line.buffered()});
     }
 };
 
@@ -111,6 +131,14 @@ const Plan = extern struct {
     pin: u8 = 1,
     batch: u16 = 32,
     verify_us: [2][2]u32 = .{ .{ 1, 1 }, .{ 1, 1 } },
+
+    profiles: [3]Profile = @splat(.{}),
+
+    fn teamSize(p: Plan) usize {
+        var count = @max(p.decode.workers, p.prompt.workers);
+        for (p.profiles) |profile| count = @max(count, profile.maxWorkers());
+        return count;
+    }
 
     fn initial(h: *const Host) Plan {
         // Q2 without software prefetch, one thread per physical core.
@@ -136,6 +164,7 @@ const Plan = extern struct {
     fn select(old: Plan, new: Plan, decode: bool, prompt: bool) Plan {
         if (old.coupled(new) and !(decode and prompt)) return old;
         var p = old;
+        if ((old.decode.mode == .planar) != (new.decode.mode == .planar)) p.profiles = @splat(.{});
         if (decode) p.decode = new.decode;
         if (prompt) {
             p.prompt = new.prompt;
@@ -159,10 +188,23 @@ const Plan = extern struct {
 
     fn sameVerifier(p: Plan, prior: Plan) bool {
         if (!prior.calibrated() or p.pin != prior.pin or !std.meta.eql(p.decode, prior.decode)) return false;
-        return std.meta.eql(p.pairPick(), prior.pairPick());
+        return std.meta.eql(p.pairPick(), prior.pairPick()) and std.meta.eql(p.profiles[0..2].*, prior.profiles[0..2].*);
     }
 
     fn valid(p: Plan, h: *const Host) bool {
+        if (p.teamSize() > h.threads()) return false;
+        for (p.profiles, 0..) |profile, i| {
+            for (profile.jobs, Schedule.stages) |j, stage| {
+                if (j.workers == 0) {
+                    if (!std.meta.eql(j, Kernel{})) return false;
+                    continue;
+                }
+                if (!j.dot.supports(j.mode) or (j.mode == .planar) != (p.decode.mode == .planar)) return false;
+                if (!std.math.isPowerOfTwo(j.rows) or j.rows < (if (j.mode == .planar) @as(u8, 8) else 16) or j.rows > 128) return false;
+                if (std.mem.findScalar(u8, j.mode.prefetches(), j.prefetch) == null) return false;
+                if (i == 2 and stage == .head or i != 0 and j.prefetch != 0 or i != 2 and j.mode.mm8Tokens() != 0) return false;
+            }
+        }
         return p.decode.valid(h) and p.prompt.valid(h) and p.pairPick().valid(h) and p.prompt.prefetch == 0 and
             p.decode.mode.mm8Tokens() == 0 and promptMode(p.prompt.mode, p.batch) and
             (p.decode.mode == .planar) == (p.prompt.mode == .planar) and
@@ -192,30 +234,142 @@ const Trial = struct {
     }
 };
 
-// The first round rotates through distinct gate panels. The finalists see
-// a fused gate/up, a down projection and an attention output projection.
+// Shapes, fusion boundaries and block sizes match Engine.projection.
+// Reuse a single physical layer across the 39 local and 13 global layers.
+const Layer = struct {
+    jobs: [8]Pool.Job,
+    head: Pool.Job,
+    tops: []Sampler.Top,
+
+    fn run(l: *Layer, pool: *Pool, stage: Stage) void {
+        switch (stage) {
+            .qkv => pool.runMany(l.jobs[0..4]),
+            .out => pool.run(l.jobs[4]),
+            .ffn => {
+                var gate = l.jobs[5];
+                gate.up = &l.jobs[6];
+                pool.run(gate);
+            },
+            .down => pool.run(l.jobs[7]),
+            .head => l.rank(pool, L.vocab),
+        }
+    }
+
+    fn rank(l: *Layer, pool: *Pool, rows: usize) void {
+        var j = l.head;
+        const n = j.x.len;
+        const tops = l.tops[0 .. n * j.workers];
+        for (tops) |*top| top.* = .{ .limit = Sampler.k };
+        const bytes = L.h / 256 * 132;
+        var first: usize = 0;
+        while (first < rows) {
+            const count = @min(rows - first, l.head.data.len / bytes);
+            j.data = l.head.data[0 .. count * bytes];
+            j.count = (count + j.block - 1) / j.block;
+            j.head = .{ .partial = tops, .first = first, .dump = null };
+            pool.run(j);
+            first += count;
+        }
+        for (tops[0..n], 0..) |*top, b| {
+            for (1..j.workers) |slot| top.merge(&tops[slot * n + b]);
+            top.sort() catch unreachable;
+        }
+    }
+
+    fn setBatch(l: *Layer, x: []const q4.Input) void {
+        for (&l.jobs) |*j| j.x = x;
+        l.head.x = x;
+    }
+
+    fn digest(l: *Layer, stage: Stage) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        if (stage == .head) {
+            for (l.tops[0..l.head.x.len]) |*top| hash.update(std.mem.asBytes(&top.items));
+        } else {
+            const start: usize = switch (stage) {
+                .qkv => 0,
+                .out => 4,
+                .ffn => 5,
+                .down => 7,
+                .head => unreachable,
+            };
+            for (l.jobs[start..][0..if (stage == .qkv) @as(usize, 4) else 1]) |j| {
+                hash.update(std.mem.sliceAsBytes(j.out[0 .. j.x.len * j.stride]));
+            }
+        }
+        return hash.final();
+    }
+
+    fn finish(l: *Layer, pool: *Pool) void {
+        inline for (.{ Stage.out, Stage.ffn, Stage.down }) |stage| l.run(pool, stage);
+    }
+};
+
+// The search can select any compiled implementation. Only its winners
+// are instantiated in the installed engine.
+fn buildJob(comptime k: usize, comptime head: bool, kernel: Kernel, tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Pool.Job {
+    inline for (std.enums.values(q4.Dot)) |dot| {
+        if (comptime !dot.available()) continue;
+        inline for (modes) |mode| {
+            if (comptime !dot.supports(mode)) continue;
+            inline for (comptime mode.prefetches()) |ahead| {
+                if (kernel.dot == dot and kernel.mode == mode and kernel.prefetch == ahead) {
+                    const path = comptime Kernel{ .dot = dot, .mode = mode, .prefetch = ahead };
+                    return path.job(k, head, kernel.rows, kernel.workers, tile, data, x, out, stride);
+                }
+            }
+        }
+    }
+    unreachable;
+}
+
 const Fixture = struct {
     data: []u8,
     x: []q4.Input,
     y: []f32,
     z: []f32,
+    tops: []Sampler.Top,
     packed_rows: ?u8 = null,
     batches: []const u16 = &.{},
     verify: ?*const Verify = null,
     once: bool = false,
+    profile: Profile = .{},
 
     fn init(a: std.mem.Allocator) !Fixture {
-        const data = try a.alignedAlloc(u8, .@"64", 3 * size + projection);
+        const data = try a.alignedAlloc(u8, .@"64", 3 * size + projection + qkv);
+        // Keep every adjacent byte pair finite when reinterpreted as FP16
+        // metadata by either packing format.
         for (data, 0..) |*b, i| b.* = @intCast(1 + (i * 37) % 57);
         const x = try a.alloc(q4.Input, max_batch);
-        for (x, 0..) |*v, i| {
-            const q: i8 = @intCast(i % 31 + 1);
-            v.q = @splat(q);
-            v.sums = @splat(@as(f32, @floatFromInt(q)) * 256);
-            v.scale = 0.005;
+        var prng = std.Random.DefaultPrng.init(42);
+        for (x) |*v| {
+            var values: [fdim]f32 = undefined;
+            for (&values) |*value| value.* = prng.random().float(f32) * 2 - 1;
+            v.quantize(&values);
         }
         const len = @as(usize, max_batch) * fdim;
-        return .{ .data = data, .x = x, .y = try a.alloc(f32, len), .z = try a.alloc(f32, len) };
+        return .{ .data = data, .x = x, .y = try a.alloc(f32, len), .z = try a.alloc(f32, len), .tops = try a.alloc(Sampler.Top, host.max_workers * 2) };
+    }
+
+    fn layer(f: Fixture, base: Kernel, n: usize) Layer {
+        var l: Layer = undefined;
+        const tile: ?usize = if (base.mode == .planar) f.packed_rows orelse base.rows else null;
+        var off: usize = 0;
+        var output: usize = 0;
+        inline for (0..8) |i| {
+            const s = comptime L.shape(@fromBackingInt(@intCast(@backingInt(L.Kind.query) + i)));
+            const stage = comptime Stage.from(s.kind);
+            const kernel = f.profile.get(stage, base);
+            const out = if (i < 4) f.y[output..] else if (i == 6) f.z else f.y;
+            l.jobs[i] = buildJob(s.k, false, kernel, tile, f.data[off..][0..s.len], f.x[0..n], out, s.n);
+            off += s.len;
+            if (i < 4) output += s.n * max_batch;
+        }
+        const head = f.profile.get(.head, base);
+        const chunk = 65536 * (L.h / 256 * 132);
+        l.head = buildJob(L.h, true, head, if (tile) |r| L.tileRows(L.vocab, r) else null, f.data[0..chunk], f.x[0..n], &.{}, L.vocab);
+        l.tops = f.tops;
+        return l;
     }
 
     fn screen(f: Fixture, h: *const Host, pool: *Pool, workers: usize, mode: Mode) ?Trial {
@@ -230,46 +384,30 @@ const Fixture = struct {
     }
 
     fn measure(f: Fixture, pool: *Pool, p: Pick, full: bool) i64 {
-        inline for (widths) |n| {
-            if (n > q4.width or (n == 16 and q4.width > 16)) continue;
-            inline for (modes) |mode| {
-                if (comptime !mode.supports(n)) continue;
-                inline for (comptime mode.prefetches()) |ahead| if (p.bytes == n and p.mode == mode and p.prefetch == ahead) {
-                    const r: usize = p.rows;
-                    const tile: ?usize = if (mode == .planar) f.packed_rows orelse r else null;
-                    var gate = Pool.matrix(hdim, n, mode, ahead, r, tile, f.data[0..size], f.x, f.y, fdim);
-                    var up = Pool.matrix(hdim, n, mode, ahead, r, tile, f.data[size .. 2 * size], f.x, f.z, fdim);
-                    var down = Pool.matrix(fdim, n, mode, ahead, r, tile, f.data[2 * size .. 3 * size], f.x, f.y, hdim);
-                    var out = Pool.matrix(L.q, n, mode, ahead, r, tile, f.data[3 * size ..], f.x, f.y, hdim);
-                    if (full) gate.up = &up;
-                    var times: [5]i64 = undefined;
-                    const reps: usize = if (full and f.batches[0] * f.batches.len < max_batch) 5 else 3;
-                    for (0..reps + 1) |i| {
-                        const start = Io.Timestamp.now(pool.io, .awake);
-                        for (f.batches, 0..) |batch, b| {
-                            gate.x = f.x[0..batch];
-                            if (full) {
-                                up.x = gate.x;
-                                down.x = gate.x;
-                                out.x = gate.x;
-                            } else gate.data = f.data[(i + b) % 3 * size ..][0..size];
-                            pool.run(gate);
-                            if (full) {
-                                pool.run(down);
-                                pool.run(out);
-                                if (f.verify) |v| v.finish(pool, p, gate, b);
-                            }
-                            std.mem.doNotOptimizeAway(f.y[16]);
-                        }
-                        const us = start.untilNow(pool.io, .awake).toMicroseconds();
-                        if (f.once) return us;
-                        if (i != 0) times[i - 1] = us;
-                    }
-                    return median(times[0..reps]);
-                };
+        var work = f.layer(p.kernel(), f.batches[0]);
+        var times: [5]i64 = undefined;
+        const reps: usize = if (full and f.batches[0] * f.batches.len < max_batch) 5 else 3;
+        for (0..reps + 1) |i| {
+            const start = Io.Timestamp.now(pool.io, .awake);
+            for (f.batches, 0..) |batch, b| {
+                work.setBatch(f.x[0..batch]);
+                if (full) {
+                    work.run(pool, .qkv);
+                    if (f.verify) |v| v.attend(pool, p, f.profile, b, batch);
+                    work.finish(pool);
+                    if (f.verify != null) work.rank(pool, std.mem.alignForward(usize, L.vocab / L.layers, 64));
+                } else {
+                    var gate = work.jobs[5];
+                    gate.data = f.data[(i + b) % 3 * size ..][0..size];
+                    pool.run(gate);
+                }
+                std.mem.doNotOptimizeAway(f.y[16]);
             }
+            const us = start.untilNow(pool.io, .awake).toMicroseconds();
+            if (f.once) return us;
+            if (i != 0) times[i - 1] = us;
         }
-        unreachable;
+        return median(times[0..reps]);
     }
 };
 
@@ -362,8 +500,10 @@ fn crossover(fixture: Fixture, pool: *Pool, plan: Plan) u8 {
     for (2..17) |n| {
         f.batches = &.{@intCast(n)};
         pool.use(plan.decode.workers);
+        f.profile = if (n == 2) plan.profiles[1] else plan.profiles[0];
         delta += f.measure(pool, plan.decode, true);
         pool.use(plan.prompt.workers);
+        f.profile = if (n == 2) plan.profiles[1] else plan.profiles[2];
         delta -= f.measure(pool, plan.prompt, true);
         if (delta < best) {
             best = delta;
@@ -436,37 +576,23 @@ fn tunePrompt(io: Io, h: *const Host, fixture: Fixture, plan: *Plan) !void {
 // Cost of one vs two outputs with the selected kernels. Four layers
 // preserve the model's three local attention calls per global call.
 const Verify = struct {
-    data: []const u8,
     pos: usize,
     local: []A.Local,
     global: []A.Global,
-    top: []Sampler.Top,
 
-    fn finish(v: *const Verify, pool: *Pool, pick: Pick, job: Pool.Job, layer: usize) void {
-        const n = job.x.len;
-        // Reuse the gate kernel for Q/K/V/gate and about 1/52 of the head.
-        var j = job;
-        j.up = null;
-        j.data = v.data[0..qkv];
-        j.count = qkv_rows / j.block;
-        pool.run(j);
-
+    fn attend(v: *const Verify, pool: *Pool, pick: Pick, profile: Profile, layer: usize, n: usize) void {
         const pos = v.pos;
         const gate: [2]A.Query = @splat(@splat(1));
         var q = gate;
-        if (layer == 3) {
-            const shape = if (pos + n > L.window) pick.attention.long else pick.attention.global;
+        const long = pos + n > L.window;
+        const index: usize = if (L.local(layer)) 0 else if (long) 2 else 1;
+        const team = profile.teams[index];
+        pool.use(if (team == 0) pick.workers else team);
+        defer pool.use(pick.workers);
+        if (!L.local(layer)) {
+            const shape = if (long) pick.attention.long else pick.attention.global;
             sweep(A.Global, shape, pool, v.global[0 .. pos + n], pos, q[0..n], gate[0..n]);
         } else sweep(A.Local, pick.attention.local, pool, v.local, pos, q[0..n], gate[0..n]);
-
-        const tops = v.top[0 .. n * pick.workers];
-        for (tops) |*top| top.* = .{ .limit = Sampler.k };
-        j.data = v.data[qkv..];
-        j.packed_rows = @min(64, j.packed_rows);
-        j.block = @max(j.block, j.packed_rows);
-        j.count = L.q / j.block;
-        j.head = .{ .partial = tops, .first = 0, .dump = null };
-        pool.run(j);
     }
 };
 
@@ -475,6 +601,31 @@ const Verification = struct {
     pool: *Pool,
     plan: Plan,
 
+    // Report the selected schedule on the whole model. These fixed-input
+    // passes are a diagnostic, never a substitute for the paired tests.
+    fn audit(t: Verification) !void {
+        var times: [2]i64 = undefined;
+        var first: [Sampler.k]Sampler.Entry = undefined;
+        for (&times, 0..) |*us, i| {
+            const n = i + 1;
+            const pick = if (i == 0) t.plan.decode else t.plan.pairPick();
+            t.pool.use(pick.workers);
+            var f = t.f;
+            f.profile = t.plan.profiles[i];
+            var layer = f.layer(pick.kernel(), n);
+            const start = Io.Timestamp.now(t.pool.io, .awake);
+            for (0..L.layers) |l| {
+                layer.run(t.pool, .qkv);
+                f.verify.?.attend(t.pool, pick, f.profile, l, n);
+                layer.finish(t.pool);
+            }
+            layer.rank(t.pool, L.vocab);
+            us.* = start.untilNow(t.pool.io, .awake).toMicroseconds();
+            if (i == 0) first = layer.tops[0].items else if (!std.meta.eql(first, layer.tops[0].items)) return error.HeadOutputMismatch;
+        }
+        std.debug.print("  synthetic {d} layers + head @{d}  single/pair {d}/{d} us\n", .{ L.layers, t.f.verify.?.pos, times[0], times[1] });
+    }
+
     pub fn time(t: Verification, i: usize) i64 {
         const n: u16 = @intCast(i + 1);
         const pick = if (n == 1) t.plan.decode else t.plan.pairPick();
@@ -482,20 +633,17 @@ const Verification = struct {
         var f = t.f;
         const batch: [4]u16 = @splat(n);
         f.batches = &batch;
+        f.profile = t.plan.profiles[i];
         f.once = true;
         return f.measure(t.pool, pick, true);
     }
 };
 
 fn tuneLookup(tests: *Paired, a: std.mem.Allocator, fixture: Fixture, pool: *Pool, plan: Plan, prior: ?Plan) ![2][2]u32 {
-    const data = try a.alignedAlloc(u8, .@"64", qkv + projection);
-    @memcpy(data, fixture.data[0..data.len]);
     var check = Verify{
-        .data = data,
         .pos = 0,
         .local = try a.alloc(A.Local, L.window + 2),
         .global = try a.alloc(A.Global, Predictor.contexts[1] + 2),
-        .top = try a.alloc(Sampler.Top, @as(usize, 2) * @max(plan.decode.workers, plan.prompt.workers)),
     };
     @memset(std.mem.sliceAsBytes(check.local), 0x3e);
     @memset(std.mem.sliceAsBytes(check.global), 0x30);
@@ -504,6 +652,7 @@ fn tuneLookup(tests: *Paired, a: std.mem.Allocator, fixture: Fixture, pool: *Poo
     trial.f.verify = &check;
     for (Predictor.contexts, &result, 0..) |pos, *us, index| {
         check.pos = pos;
+        try trial.audit();
         const kind: Paired.Check = if (index == 0) .short_pair else .long_pair;
         const samples = tests.measure(pool.io, kind, trial) orelse {
             if (prior) |p| return p.verify_us;
@@ -546,6 +695,8 @@ const Matrices = struct {
     pool: *Pool,
     picks: [2]Pick,
     rows: [2]u8,
+    profiles: [2]Profile,
+    pair: ?Profile = null,
     batch: [2]u16 = .{ 0, 0 },
     affinity: ?*const Host = null,
     pin: u8 = 0,
@@ -560,6 +711,17 @@ const Matrices = struct {
         const b = t.batch[i];
         const schedule: [max_batch / batches[0]]u16 = @splat(b);
         if (b != 0) f.batches = schedule[0 .. max_batch / b];
+        f.profile = t.profiles[i];
+        // At the crossover only width two has its own overrides.
+        if (t.pair) |pair| {
+            var elapsed: i64 = 0;
+            for (t.f.batches) |*n| {
+                f.batches = @as(*const [1]u16, n);
+                f.profile = if (n.* == 2) pair else t.profiles[i];
+                elapsed += f.measure(t.pool, p, true);
+            }
+            return elapsed;
+        }
         return f.measure(t.pool, p, true);
     }
 };
@@ -571,9 +733,18 @@ fn improves(tests: *Paired, io: Io, h: *const Host, f: Fixture, before: Plan, af
     if (std.meta.eql(a, b) and (!prompt or (before.batch == after.batch and
         (a.mode != .planar or before.decode.rows == after.decode.rows)))) return true;
     var pool: Pool = .{ .io = io };
-    try pool.startSplit(h.cores[0..@max(a.workers, b.workers)], @min(a.workers, b.workers));
+    var teams = Teams.init(h, before);
+    teams.add(b.workers);
+    try pool.startTeams(h.cores[0..@max(before.teamSize(), b.workers)], teams.list());
     defer pool.stop();
-    var t = Matrices{ .f = f, .pool = &pool, .picks = .{ a, b }, .rows = .{ before.decode.rows, after.decode.rows } };
+    const profile = if (prompt) before.profiles[2] else before.profiles[0];
+    var t = Matrices{
+        .f = f,
+        .pool = &pool,
+        .picks = .{ a, b },
+        .rows = .{ before.decode.rows, after.decode.rows },
+        .profiles = .{ profile, if ((a.mode == .planar) == (b.mode == .planar)) profile else .{} },
+    };
     t.f.batches = &.{ 1, 1, 1 };
     if (prompt) t.batch = .{ before.batch, after.batch };
     return tests.faster(io, decision, t);
@@ -598,6 +769,156 @@ test "a split layout vote keeps independently tunable kernels" {
     try std.testing.expectEqual(0, layout(plan, planar, planar));
     try std.testing.expectEqual(1, layout(plan, striped, planar));
     try std.testing.expectEqual(1, layout(plan, planar, striped));
+}
+
+// Ordered prefixes are performance cores, physical cores including E
+// cores, then SMT siblings. Keep any intermediate team from the prior.
+const Teams = struct {
+    counts: [host.max_workers]usize = undefined,
+    len: usize = 0,
+
+    fn add(t: *Teams, workers: usize) void {
+        if (workers == 0 or std.mem.findScalar(usize, t.list(), workers) != null) return;
+        t.counts[t.len] = workers;
+        t.len += 1;
+    }
+
+    fn list(t: *const Teams) []const usize {
+        return t.counts[0..t.len];
+    }
+
+    fn init(h: *const Host, p: Plan) Teams {
+        var t = Teams{};
+        t.add(p.decode.workers);
+        t.add(p.prompt.workers);
+        t.add((h.performance + 1) / 2);
+        t.add(h.performance);
+        const physical = h.threads() - h.smt;
+        if (physical > h.performance) {
+            t.add(h.performance + 1);
+            t.add((h.performance + physical + 1) / 2);
+            t.add(physical - 1); // leave an efficiency core available to the reader
+        }
+        t.add(physical);
+        t.add((physical + h.threads() + 1) / 2);
+        t.add(h.threads());
+        for (p.profiles) |profile| {
+            for (profile.jobs) |job| t.add(job.workers);
+            for (profile.teams) |team| t.add(team);
+        }
+        return t;
+    }
+};
+
+const StageTrial = struct {
+    pool: *Pool,
+    work: [2]Layer,
+    stage: ?Stage,
+    rank: bool,
+
+    pub fn time(t: *StageTrial, i: usize) i64 {
+        const l = &t.work[i];
+        const start = Io.Timestamp.now(t.pool.io, .awake);
+        if (t.stage) |stage| l.run(t.pool, stage) else {
+            l.run(t.pool, .qkv);
+            l.finish(t.pool);
+            if (t.rank) l.rank(t.pool, std.mem.alignForward(usize, L.vocab / L.layers, 64));
+        }
+        return @intCast(start.untilNow(t.pool.io, .awake).toNanoseconds());
+    }
+
+    fn digest(t: *StageTrial, i: usize) u64 {
+        _ = t.time(i);
+        return t.work[i].digest(t.stage.?);
+    }
+};
+
+// Screen all supported dot products on each job, including AVX2 on
+// VNNI hosts. Limit screening to a tile of prompt positions. Confirmation
+// uses the real prompt batch, the full vocabulary and fresh samples.
+fn stageTime(f: Fixture, pool: *Pool, stage: Stage, k: Kernel, n: usize, quick: bool) i64 {
+    // Compare equal work even when I8MM variants have different tile sizes.
+    const batch = @min(n, if (q4.i8mm) Mode.mm8_128.mm8Tokens() else q4.min_prefill);
+    var work = f.layer(k, batch);
+    var times: [3]i64 = undefined;
+    for (0..times.len + 1) |i| {
+        const start = Io.Timestamp.now(pool.io, .awake);
+        if (stage == .head) work.rank(pool, if (quick) L.q else L.f) else work.run(pool, stage);
+        if (i != 0) times[i - 1] = @intCast(start.untilNow(pool.io, .awake).toNanoseconds());
+    }
+    return median(&times);
+}
+
+fn nominate(f: Fixture, pool: *Pool, stage: Stage, base: Kernel, current: Kernel, n: usize, teams: []const usize) Kernel {
+    var best = current;
+    var fastest = stageTime(f, pool, stage, current, n, false);
+    for (std.enums.values(q4.Dot)) |dot| {
+        if (!dot.available()) continue;
+        var path = base;
+        path.dot = dot;
+        var contender = path;
+        var time: i64 = std.math.maxInt(i64);
+        for (modes) |mode| {
+            if ((mode == .planar) != (base.mode == .planar) or !dot.supports(mode)) continue;
+            if (n == 1 and mode != .planar and mode != .stripe2 and mode != .masked and mode != .ahead) continue;
+            if (n > 1 and !promptMode(mode, @intCast(n))) continue;
+            if (n == 2 and (mode.mm8Tokens() != 0 or mode == .mm4 or mode == .half4 or mode == .stripe4 or mode == .stripe8)) continue;
+            path.mode = mode;
+            for (mode.prefetches()) |distance| {
+                path.prefetch = distance;
+                const ns = stageTime(f, pool, stage, path, n, true);
+                if (ns < time) {
+                    time = ns;
+                    contender = path;
+                }
+            }
+        }
+        if (time == std.math.maxInt(i64)) continue;
+        for (teams) |team| {
+            contender.workers = @intCast(team);
+            if (std.meta.eql(contender, current)) continue;
+            const ns = stageTime(f, pool, stage, contender, n, false);
+            if (ns < fastest) {
+                best = contender;
+                fastest = ns;
+            }
+        }
+    }
+    return best;
+}
+
+fn tuneStages(tests: *Paired, fixture: Fixture, pool: *Pool, plan: *Plan, teams: []const usize) !void {
+    const picks = [_]Pick{ plan.decode, plan.pairPick(), plan.prompt };
+    const batches_used = [_]usize{ 1, 2, plan.batch };
+    var f = fixture;
+    inline for (Schedule.phases, 0..) |phase, i| {
+        const base = picks[i].kernel();
+        pool.use(base.workers);
+        const n = batches_used[i];
+        const old = plan.profiles[i];
+        var next = old;
+        inline for (Schedule.stages, 0..) |stage, j| {
+            if (i == 2 and stage == .head) continue;
+            const current = old.get(stage, base);
+            const candidate = nominate(f, pool, stage, base, current, n, teams);
+            if (!std.meta.eql(candidate, current)) {
+                const check = @field(Paired.Check, phase ++ "_" ++ @tagName(stage));
+                var trial = StageTrial{ .pool = pool, .work = .{ f.layer(current, n), f.layer(candidate, n) }, .stage = stage, .rank = false };
+                if (trial.digest(0) != trial.digest(1)) return error.KernelOutputMismatch;
+                if (tests.faster(pool.io, check, &trial)) {
+                    next.jobs[j] = if (std.meta.eql(candidate, base)) .{} else candidate;
+                }
+            }
+        }
+        if (!std.meta.eql(old, next)) {
+            f.profile = old;
+            const before = f.layer(base, n);
+            f.profile = next;
+            var trial = StageTrial{ .pool = pool, .work = .{ before, f.layer(base, n) }, .stage = null, .rank = i != 2 };
+            if (tests.faster(pool.io, @field(Paired.Check, phase ++ "_mix"), &trial)) plan.profiles[i] = next;
+            f.profile = .{};
+        }
+    }
 }
 
 fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: bool) !Plan {
@@ -635,31 +956,48 @@ fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: boo
     const d = plan.decode.workers;
     const p = plan.prompt.workers;
     var pool: Pool = .{ .io = init.io };
-    try pool.startSplit(h.cores[0..@max(d, p)], @min(d, p));
+    const teams = Teams.init(h, plan);
+    try pool.startTeams(h.cores[0..h.threads()], teams.list());
     defer pool.stop();
-    const cut = crossover(f, &pool, plan);
-    if (cut != plan.cutoff) {
-        // Only widths between the two cutoffs change kernels.
-        const lo = @min(cut, plan.cutoff);
-        const hi = @max(cut, plan.cutoff);
-        var changed: [15]u16 = undefined;
-        for (lo..hi, 0..) |n, i| changed[i] = @intCast(n);
-        var trial = Matrices{ .f = f, .pool = &pool, .rows = @splat(plan.decode.rows), .picks = if (cut > plan.cutoff) .{ plan.prompt, plan.decode } else .{ plan.decode, plan.prompt } };
-        trial.f.batches = changed[0 .. hi - lo];
-        if (tests.faster(init.io, .cutoff, trial)) plan.cutoff = cut;
-    }
-    if (h.cores[0] != host.any and @max(d, p) > 1 and h.unpin()) {
-        // Affinity is shared. A prefill win cannot buy a decode regression.
-        var t = Matrices{ .f = f, .pool = &pool, .picks = @splat(plan.decode), .rows = @splat(plan.decode.rows), .affinity = h, .pin = plan.pin };
-        t.f.batches = &.{ 1, 1, 1 };
-        if (tests.faster(init.io, .decode_pin, t)) {
-            t.picks = @splat(plan.prompt);
-            t.batch = @splat(plan.batch);
-            if (tests.faster(init.io, .prompt_pin, t)) plan.pin ^= 1;
+    {
+        const cut = crossover(f, &pool, plan);
+        if (cut != plan.cutoff) {
+            // Only widths between the two cutoffs change kernels.
+            const lo = @min(cut, plan.cutoff);
+            const hi = @max(cut, plan.cutoff);
+            var changed: [15]u16 = undefined;
+            for (lo..hi, 0..) |n, i| changed[i] = @intCast(n);
+            var trial = Matrices{
+                .f = f,
+                .pool = &pool,
+                .rows = @splat(plan.decode.rows),
+                .picks = if (cut > plan.cutoff) .{ plan.prompt, plan.decode } else .{ plan.decode, plan.prompt },
+                .profiles = if (cut > plan.cutoff) .{ plan.profiles[2], plan.profiles[0] } else .{ plan.profiles[0], plan.profiles[2] },
+                .pair = plan.profiles[1],
+            };
+            trial.f.batches = changed[0 .. hi - lo];
+            if (tests.faster(init.io, .cutoff, trial)) plan.cutoff = cut;
         }
-        place(h, plan.pin);
+        if (h.cores[0] != host.any and @max(d, p) > 1 and h.unpin()) {
+            // Affinity is shared. A prefill win cannot buy a decode regression.
+            var t = Matrices{ .f = f, .pool = &pool, .picks = @splat(plan.decode), .rows = @splat(plan.decode.rows), .profiles = @splat(plan.profiles[0]), .affinity = h, .pin = plan.pin };
+            t.f.batches = &.{ 1, 1, 1 };
+            if (tests.faster(init.io, .decode_pin, t)) {
+                t.picks = @splat(plan.prompt);
+                t.profiles = @splat(plan.profiles[2]);
+                t.batch = @splat(plan.batch);
+                if (tests.faster(init.io, .prompt_pin, t)) plan.pin ^= 1;
+            }
+            place(h, plan.pin);
+        }
     }
-    try tuneAttention(&tests, a, &pool, &plan);
+    std.debug.print("  projection teams {any}  dot products", .{teams.list()});
+    for (std.enums.values(q4.Dot)) |dot| if (dot.available()) {
+        std.debug.print(" {s}", .{@tagName(dot)});
+    };
+    std.debug.print("\n", .{});
+    try tuneStages(&tests, f, &pool, &plan, teams.list());
+    try tuneAttention(&tests, a, &pool, &plan, teams.list());
     const compatible = same_source and plan.sameVerifier(prior.?);
     plan.verify_us = try tuneLookup(&tests, a, f, &pool, plan, if (compatible) prior else null);
     return plan;
@@ -681,8 +1019,10 @@ fn TrialSweep(comptime T: type) type {
         input: []const A.Query,
         q: []A.Query,
         picks: [2]Heads,
+        workers: [2]u8,
 
         pub fn time(t: @This(), i: usize) i64 {
+            t.pool.use(t.workers[i]);
             @memcpy(t.q, t.input);
             const start = Io.Timestamp.now(t.pool.io, .awake);
             sweep(T, t.picks[i], t.pool, t.items, t.items.len - t.q.len, t.q, t.input);
@@ -691,34 +1031,41 @@ fn TrialSweep(comptime T: type) type {
             return @intCast(ns);
         }
 
-        fn choose(t: *@This(), tests: *Paired, check: Paired.Check, short: ?Paired.Check) Heads {
+        fn choose(t: *@This(), tests: *Paired, check: Paired.Check, short: ?Paired.Check, teams: []const usize, base: u8, team: *u8) Heads {
             const old = t.picks[0];
             var best = old;
             var fastest: i64 = std.math.maxInt(i64);
-            for (groups) |heads| for ([_]u8{ 0, 1 }) |transpose| {
-                t.picks[1] = .{ .heads = heads, .transpose = transpose };
-                var times: [5]i64 = undefined;
-                _ = t.time(1);
-                for (&times) |*ns| ns.* = t.time(1);
-                const ns = median(&times);
-                if (ns < fastest) {
-                    fastest = ns;
-                    best = t.picks[1];
-                }
-            };
+            var best_team = t.workers[0];
+            for (teams) |workers| {
+                t.workers[1] = @intCast(workers);
+                for (groups) |heads| for ([_]u8{ 0, 1 }) |transpose| {
+                    t.picks[1] = .{ .heads = heads, .transpose = transpose };
+                    var times: [5]i64 = undefined;
+                    _ = t.time(1);
+                    for (&times) |*ns| ns.* = t.time(1);
+                    const ns = median(&times);
+                    if (ns < fastest) {
+                        fastest = ns;
+                        best = t.picks[1];
+                        best_team = t.workers[1];
+                    }
+                };
+            }
             t.picks[1] = best;
-            if (std.meta.eql(old, best) or !tests.faster(t.pool.io, check, t.*)) return old;
+            t.workers[1] = best_team;
+            if ((std.meta.eql(old, best) and best_team == t.workers[0]) or !tests.faster(t.pool.io, check, t.*)) return old;
             if (short) |guard| {
                 var trial = t.*;
                 trial.items = t.items[0..Predictor.contexts[0]];
                 if (!tests.faster(t.pool.io, guard, trial)) return old;
             }
+            team.* = if (best_team == base) 0 else best_team;
             return best;
         }
     };
 }
 
-fn tuneAttention(tests: *Paired, a: std.mem.Allocator, pool: *Pool, plan: *Plan) !void {
+fn tuneAttention(tests: *Paired, a: std.mem.Allocator, pool: *Pool, plan: *Plan, teams: []const usize) !void {
     const local = try a.alloc(A.Local, L.window);
     defer a.free(local);
     const global = try a.alloc(A.Global, Predictor.contexts[1]);
@@ -742,16 +1089,17 @@ fn tuneAttention(tests: *Paired, a: std.mem.Allocator, pool: *Pool, plan: *Plan)
         x.* = rand.float(f32) * 2 - 1;
     };
     const pair = plan.pairPick();
-    inline for (.{ "decode", "pair", "prompt" }, .{ 1, 2, 16 }, .{ &plan.decode, &pair, &plan.prompt }) |phase, n, pick| {
+    inline for (Schedule.phases, .{ 1, 2, 16 }, .{ &plan.decode, &pair, &plan.prompt }, 0..) |phase, n, pick, i| {
         pool.use(pick.workers);
         const choices = if (n == 2) &plan.pair else &pick.attention;
-        inline for (.{ "local", "global", "long" }, .{ local, global[0..L.window], global }) |name, items| {
+        inline for (Schedule.attention, .{ local, global[0..L.window], global }, 0..) |name, items, j| {
+            const team = &plan.profiles[i].teams[j];
             const current = &@field(choices, name);
             const T = std.meta.Elem(@TypeOf(items));
-            var trial = TrialSweep(T){ .pool = pool, .items = items, .input = input[0..n], .q = q[0..n], .picks = @splat(current.*) };
+            var trial = TrialSweep(T){ .pool = pool, .items = items, .input = input[0..n], .q = q[0..n], .picks = @splat(current.*), .workers = @splat(if (team.* == 0) pick.workers else team.*) };
             const id = phase ++ "_" ++ name;
             const guard: ?Paired.Check = if (comptime std.mem.eql(u8, name, "long")) null else @field(Paired.Check, id ++ "256");
-            current.* = trial.choose(tests, @field(Paired.Check, id), guard);
+            current.* = trial.choose(tests, @field(Paired.Check, id), guard, teams, pick.workers, team);
         }
     }
 }
@@ -768,6 +1116,22 @@ const Cache = extern struct {
         const c = std.mem.bytesToValue(Cache, bytes);
         if (!c.plan.valid(h) or c.plan.id(c.source ^ machine) != c.checksum) return null;
         return c;
+    }
+
+    fn v2(bytes: []const u8, h: *const Host, machine: u64) ?Cache {
+        const Old = extern struct {
+            source: u64,
+            checksum: u64,
+            plan: extern struct { decode: Pick, prompt: Pick, pair: Attention, cutoff: u8, pin: u8, batch: u16, verify_us: [2][2]u32 },
+        };
+        if (bytes.len != @sizeOf(Old)) return null;
+        const c = std.mem.bytesToValue(Old, bytes);
+        var hash = std.hash.Wyhash.init(c.source ^ machine);
+        std.hash.autoHash(&hash, c.plan);
+        if (hash.final() != c.checksum) return null;
+        const plan: Plan = .{ .decode = c.plan.decode, .prompt = c.plan.prompt, .pair = c.plan.pair, .cutoff = c.plan.cutoff, .pin = c.plan.pin, .batch = c.plan.batch, .verify_us = c.plan.verify_us };
+        if (!plan.valid(h)) return null;
+        return .{ .source = c.source, .checksum = plan.id(c.source ^ machine), .plan = plan };
     }
 
     // A previous build chose one grouping per phase. Start each new
@@ -815,7 +1179,7 @@ const Cache = extern struct {
 // Planar packs carry a separate stripe fallback for existing Q2 files.
 pub fn checkConfig(comptime t: type) void {
     @setEvalBranchQuota(50000);
-    if (t.cores.len != @max(t.decode.workers, t.prompt.workers) or t.cores.len > host.max_workers)
+    if (t.cores.len < @max(t.decode.workers, t.prompt.workers) or t.cores.len > host.max_workers)
         @compileError("invalid Muze worker pool");
     if (t.slab % t.page != 0 or t.slab < L.f / 256 * 132 * 128)
         @compileError("invalid Muze slab size");
@@ -824,6 +1188,7 @@ pub fn checkConfig(comptime t: type) void {
     var p = Plan{
         .decode = undefined,
         .prompt = undefined,
+        .profiles = .{ Profile.from(t.decode), Profile.from(t.pair), Profile.from(t.prompt) },
         .pin = @intFromBool(t.cores[0] != host.any),
         .pair = .{ .local = Heads.from(t.pair), .global = Heads.from(t.pair.global), .long = Heads.from(t.pair.long) },
         .batch = t.prefill,
@@ -840,7 +1205,10 @@ pub fn checkConfig(comptime t: type) void {
             .attention = .{ .local = Heads.from(phase), .global = Heads.from(phase.global), .long = Heads.from(phase.long) },
         };
     }
-    if (!p.valid(&h) or p.id(0) != plan_id) @compileError("Muze configuration does not match the tuned plan");
+    const source = if (t.cutoff == 2) t.prompt else t.decode;
+    if (t.pair.bytes != source.bytes or t.pair.rows != source.rows or t.pair.workers != source.workers or
+        !std.mem.eql(u8, t.pair.mode, source.mode)) @compileError("invalid Muze pair kernel");
+    if (!p.valid(&h) or p.teamSize() != t.cores.len or p.id(0) != plan_id) @compileError("Muze configuration does not match the tuned plan");
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -857,11 +1225,13 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     var hash = std.hash.Wyhash.init(h.fingerprint());
     hash.update(@import("builtin").zig_version_string);
     const machine = hash.final();
-    const path = try std.fmt.allocPrint(a, "{s}/muze-v2-{x}", .{ args[2], machine });
+    const path = try std.fmt.allocPrint(a, "{s}/muze-v3-{x}", .{ args[2], machine });
     const cwd = Io.Dir.cwd();
     var buf: [@sizeOf(Cache) + 1]u8 = undefined;
     const saved = if (cwd.readFile(init.io, path, &buf)) |data| Cache.read(data, &h, machine) else |err| switch (err) {
         error.FileNotFound => blk: {
+            const v2 = try std.fmt.allocPrint(a, "{s}/muze-v2-{x}", .{ args[2], machine });
+            if (Cache.v2(cwd.readFile(init.io, v2, &buf) catch "", &h, machine)) |c| break :blk c;
             const old = try std.fmt.allocPrint(a, "{s}/muze-v1-{x}", .{ args[2], machine });
             break :blk Cache.previous(cwd.readFile(init.io, old, &buf) catch "", &h, machine);
         },
@@ -876,7 +1246,7 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
         break :blk c.source;
     } else blk: {
         hash = std.hash.Wyhash.init(machine);
-        inline for (.{ "tune.zig", "paired.zig", "host.zig", "pool.zig", "q4.zig", "attention.zig", "sampler.zig", "predictor.zig", "engine.zig", "layout.zig", "weights.zig" }) |name|
+        inline for (.{ "tune.zig", "paired.zig", "host.zig", "pool.zig", "schedule.zig", "q4.zig", "attention.zig", "sampler.zig", "predictor.zig", "engine.zig", "layout.zig", "weights.zig" }) |name|
             hash.update(@embedFile(name));
         break :blk hash.final();
     };
@@ -897,7 +1267,7 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
         break :blk p;
     };
     const stripes = plan.decode.mode != .planar;
-    const workers = @max(plan.decode.workers, plan.prompt.workers);
+    const workers = plan.teamSize();
     const reader = h.readerCore(workers);
     const estimate = if (h.l1 == 0 and h.l3 == 0) 8 << 20 else @max(h.l2 * 2, h.l3 / 4);
     const slab = std.mem.alignForward(usize, std.math.clamp(estimate, 2 << 20, 16 << 20), h.page);
@@ -923,7 +1293,8 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     try w.writer.writeAll("};\n");
     try w.writer.writeAll(
         \\pub const Heads = struct { heads: usize = 4, transpose: bool = false };
-        \\pub const Phase = struct { workers: usize, rows: usize, bytes: usize, mode: []const u8, heads: usize, transpose: bool, global: Heads = .{}, long: Heads = .{} };
+        \\pub const Job = struct { isa: []const u8 = "", mode: []const u8 = "", workers: u8 = 0, rows: u8 = 0, prefetch: u8 = 0 };
+        \\pub const Phase = struct { isa: []const u8 = "", jobs: [5]Job = @splat(.{}), teams: [3]u16 = @splat(0), workers: usize, rows: usize, bytes: usize, mode: []const u8, heads: usize, transpose: bool, global: Heads = .{}, long: Heads = .{} };
         \\pub fn phase(n: usize) Phase { return if (n < cutoff) decode else prompt; }
         \\
     );
@@ -931,9 +1302,9 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     std.debug.print("plan {x}  MUSE15Q{d}  prefill {d}  switch at {d} tokens  prefetch {d}{s}\n", .{ plan.id(0), @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff, plan.decode.prefetch, affinity });
     std.debug.print("lookup  single/pair {d}/{d} us at 256, {d}/{d} us at 32K\n", .{ plan.verify_us[0][0], plan.verify_us[0][1], plan.verify_us[1][0], plan.verify_us[1][1] });
     std.debug.print(phase_header, .{});
-    try plan.decode.emit(&w.writer, "decode");
-    try plan.pairPick().emit(&w.writer, "pair");
-    try plan.prompt.emit(&w.writer, "prompt");
+    try plan.decode.emit(&w.writer, "decode", plan.profiles[0]);
+    try plan.pairPick().emit(&w.writer, "pair", plan.profiles[1]);
+    try plan.prompt.emit(&w.writer, "prompt", plan.profiles[2]);
     try cwd.writeFile(init.io, .{ .sub_path = args[1], .data = w.written() });
 }
 
@@ -1085,4 +1456,58 @@ test "pair attention follows its own measurements and shares the selected matrix
     p = old;
     p.pair.local.transpose = 2;
     try std.testing.expect(!p.valid(&h));
+}
+
+test "hybrid teams include the P cores, partial E teams, spare reader and SMT" {
+    var h = Host{ .performance = 4, .efficiency = 4, .smt = 4, .page = 4096, .reader = 7 };
+    for (&h.cores, 0..) |*core, i| core.* = @intCast(i);
+    var plan = Plan.initial(&h);
+    plan.decode.workers = 4;
+    plan.prompt.workers = 6;
+    const teams = Teams.init(&h, plan);
+    for ([_]usize{ 2, 4, 5, 6, 7, 8, 10, 12 }) |n| try std.testing.expect(std.mem.findScalar(usize, teams.list(), n) != null);
+    try std.testing.expectEqual(7, h.readerCore(plan.teamSize()));
+    const old = plan;
+    plan.profiles[0].teams[2] = 8;
+    try std.testing.expectEqual(8, plan.teamSize());
+    try std.testing.expect(!old.sameVerifier(plan));
+    try std.testing.expectEqual(8, h.readerCore(plan.teamSize()));
+    plan.profiles[1].jobs[0] = plan.decode.kernel();
+    plan.profiles[1].jobs[0].workers = 12;
+    try std.testing.expectEqual(12, plan.teamSize());
+    try std.testing.expectEqual(host.any, h.readerCore(plan.teamSize()));
+    try std.testing.expect(plan.valid(&h));
+    plan.profiles[1].jobs[0].workers = 13;
+    try std.testing.expect(!plan.valid(&h));
+}
+
+test "reject unsupported dots and invalid combinations in the saved plan" {
+    const h = Host{ .performance = 4, .page = 4096 };
+    var p = Plan.initial(&h);
+    const k = &p.profiles[0].jobs[0];
+    k.* = p.decode.kernel();
+    for (std.enums.values(q4.Dot)) |d| {
+        k.dot = d;
+        k.mode = .stripe2;
+        try std.testing.expectEqual(d.available(), p.valid(&h));
+        k.mode = .masked;
+        try std.testing.expectEqual(d.available() and (d == .vnni256 or d == .vnni512), p.valid(&h));
+    }
+    k.dot = @fromBackingInt(@intCast(250));
+    try std.testing.expect(!p.valid(&h));
+}
+
+test "the benchmark covers all projection shapes and exactly one 3:1 attention cycle" {
+    var bytes: usize = 0;
+    for (L.parts[L.base(0) + 1 .. L.base(1)]) |section| bytes += section.len;
+    try std.testing.expectEqual(3 * size + projection + qkv, bytes);
+    for (0..L.layers) |l| {
+        for (0..8) |i| {
+            const s = L.parts[L.base(l) + 1 + i];
+            const base = L.parts[L.base(0) + 1 + i];
+            try std.testing.expectEqual(Stage.from(base.kind), Stage.from(s.kind));
+            try std.testing.expectEqual(base.len, s.len);
+        }
+        try std.testing.expectEqual(L.local(l % 4), L.local(l));
+    }
 }

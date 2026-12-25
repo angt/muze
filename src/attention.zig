@@ -139,7 +139,9 @@ fn Heads(comptime heads: usize) type {
         result: Q = @splat(0),
         high: [heads]f32 = @splat(-std.math.inf(f32)),
         mass: [heads]f32 = @splat(0),
-        pub fn add(s: *@This(), q: *const Q, p: anytype) void {
+
+        // Keep the same call boundary whether one or both KV layouts use add.
+        pub noinline fn add(s: *@This(), q: *const Q, p: anytype) void {
             var scores: [heads]f32 = undefined;
             inline for (0..heads) |h| {
                 const a = h * L.d;
@@ -336,7 +338,19 @@ pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []
     return c.attend(tune.prompt, layer, pos, q, k, v, gate);
 }
 
+pub fn useTeam(pool: ?*Pool, comptime phase: tune.Phase, local: bool, len: usize) usize {
+    const p = pool orelse return 0;
+    const previous = p.active + 1;
+    if (@hasField(tune.Phase, "teams")) {
+        const workers = phase.teams[if (local) @as(usize, 0) else if (len > L.window) @as(usize, 2) else 1];
+        if (workers != 0 and workers <= p.running + 1) p.use(workers);
+    }
+    return previous;
+}
+
 fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+    const previous = useTeam(c.pool, phase, L.local(layer), pos + q.len);
+    defer if (c.pool) |p| p.use(previous);
     if (!L.local(layer)) {
         // Choose once for the whole sweep, including every chunk of a spill.
         if (pos + q.len > L.window)
@@ -482,7 +496,8 @@ test "parallel heads match serial KV through ring wrap and at the global cutoff"
     const cores: [5]u16 = @splat(65535);
     for ([_]usize{ 2, 5 }) |workers| {
         var pool: Pool = .{ .io = std.testing.io };
-        try pool.start(cores[0..workers]);
+        // A saved plan can request a smaller team during either sweep.
+        try pool.startTeams(cores[0..workers], &.{ 2, 3, 4 });
         defer pool.stop();
         for ([_]usize{ 0, 0, 3, 3 }, [_]usize{ cap - 1, L.window + 1, 127, 128 }) |layer, pos| {
             const rope = Rope.init(pos);

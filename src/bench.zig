@@ -3,6 +3,7 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const L = @import("layout.zig");
 const tune = @import("tune");
+const Schedule = @import("schedule.zig");
 const Tuner = @import("tune.zig");
 const Engine = @import("engine.zig");
 const host = @import("host.zig");
@@ -387,6 +388,7 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
         try w.print(Tuner.phase_row, .{
             name,
             mode,
+            Schedule.Kernel.configured(@field(tune, name), 0).isa(std.mem.eql(u8, name, "pair")),
             p.workers,
             p.rows,
             p.bytes,
@@ -397,6 +399,8 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
             p.long.heads,
             if (p.long.transpose) "T" else "",
         });
+        const profile = comptime Schedule.Profile.from(@field(tune, name));
+        try profile.print(w);
     }
     if (base) |old| {
         if (r.executable != null and r.executable == old.executable)
@@ -417,7 +421,7 @@ fn delta(w: *Io.Writer, old: f64, new: f64) !void {
 
 fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writer) !void {
     var pool: Pool = .{ .io = io };
-    try pool.startSplit(&tune.cores, @min(tune.decode.workers, tune.prompt.workers));
+    try Schedule.start(&pool, tune);
     defer pool.stop();
     host.place(tune.cores[0], false);
     const results = try a.alloc(Micro.Result, r.settings.cases.len);

@@ -130,6 +130,8 @@ fn attention(comptime T: type, count: usize, n: usize, m: *Micro, name: Case, ti
         }
 
         fn apply(t: *@This(), comptime phase: tune.Phase) void {
+            const previous = A.useTeam(t.pool, phase, T == A.Local, t.items.len);
+            defer t.pool.use(previous);
             const pos = t.items.len - t.q.len;
             if (T == A.Local) return A.sweep(phase.heads, phase.transpose, t.pool, T, t.items, pos, t.q, t.gate, &.{});
             if (t.items.len > L.window)
@@ -300,7 +302,7 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
         }
     }
     if (name == .head) {
-        t.top = try a.alloc(Sampler.Top, tune.decode.workers);
+        t.top = try a.alloc(Sampler.Top, Engine.headWorkers(1));
         t.jobs[0] = try m.matrix(L.last + 1, x, out);
         t.jobs[0].head = .{ .partial = t.top, .first = 0, .dump = null };
     }

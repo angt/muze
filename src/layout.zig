@@ -52,32 +52,37 @@ pub fn base(layer: usize) usize {
     return 1 + layer * 9;
 }
 pub const last = base(layers);
+pub fn shape(kind: Kind) Section {
+    const n: usize = switch (kind) {
+        .embed, .head => vocab,
+        .query, .gate => q,
+        .key, .value => kv,
+        .swish, .up => f,
+        else => h,
+    };
+    const k: usize = switch (kind) {
+        .output => q,
+        .down => f,
+        .norm, .final => 0,
+        else => h,
+    };
+    const len: usize = switch (kind) {
+        .norm => 4 * h * 2,
+        .final => h * 2,
+        else => n * k / 256 * 132,
+    };
+    return .{ .kind = kind, .start = 0, .len = len, .n = n, .k = k };
+}
+
 pub const parts = blk: {
     @setEvalBranchQuota(50000);
     var a: [last + 2]Section = undefined;
     var off: usize = page;
     for (&a, 0..) |*s, i| {
         const kind: Kind = if (i == 0) .embed else if (i == last) .final else if (i == last + 1) .head else @fromBackingInt(1 + (i - 1) % 9);
-        const n: usize = switch (kind) {
-            .embed, .head => vocab,
-            .query, .gate => q,
-            .key, .value => kv,
-            .swish, .up => f,
-            else => h,
-        };
-        const k: usize = switch (kind) {
-            .output => q,
-            .down => f,
-            .norm, .final => 0,
-            else => h,
-        };
-        const len: usize = switch (kind) {
-            .norm => 4 * h * 2,
-            .final => h * 2,
-            else => n * k / 256 * 132,
-        };
-        s.* = .{ .kind = kind, .start = off, .len = len, .n = n, .k = k };
-        off = std.mem.alignForward(usize, off + len, page);
+        s.* = shape(kind);
+        s.start = off;
+        off = std.mem.alignForward(usize, s.end(), page);
     }
     break :blk a;
 };
