@@ -203,7 +203,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     if (n == 0 or n > e.block.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
     e.use(n);
     try e.weights.start(1, outputs != 0);
-    defer e.weights.stop();
+    defer e.weights.endTarget();
     // Independent prompt lookups can fault on different embedding pages.
     // Validate before dispatch so workers need no error channel.
     const Input = struct {

@@ -205,6 +205,8 @@ const Phase = struct {
     wait_ns: u64 = 0,
     kv_read: usize = 0,
     faults: usize = 0,
+    locked: usize = 0,
+    draft_locked: usize = 0,
 
     fn begin(p: *Phase, e: *Engine) void {
         const w = &e.weights;
@@ -221,6 +223,8 @@ const Phase = struct {
         p.ns = @intCast(@max(1, start.untilNow(w.io, .awake).toNanoseconds()));
         p.low = w.low;
         p.end = w.mapped;
+        p.locked = w.locks.bytes;
+        p.draft_locked = w.locks.draftBytes();
         p.faults = host.pageIns() -| p.faults;
         p.wait_ns = w.wait_ns.?;
         p.streamed = w.read_bytes - p.streamed;
@@ -232,6 +236,46 @@ const Phase = struct {
     }
 };
 
+// A pass with explicit weight or KV reads can also fault. Count it once.
+const Target = struct {
+    const Group = struct {
+        count: usize = 0,
+        ns: u64 = 0,
+        max_ns: u64 = 0,
+        user_us: u64 = 0,
+        system_us: u64 = 0,
+        faults: usize = 0,
+    };
+
+    quiet: Group = .{},
+    paging: Group = .{},
+    reads: Group = .{},
+
+    fn add(t: *Target, ns: u64, read: bool, before: host.Usage, after: host.Usage) void {
+        const faults = after.faults -| before.faults;
+        const g = if (read) &t.reads else if (faults != 0) &t.paging else &t.quiet;
+        g.count += 1;
+        g.ns += ns;
+        g.max_ns = @max(g.max_ns, ns);
+        g.user_us += after.user_us -| before.user_us;
+        g.system_us += after.system_us -| before.system_us;
+        g.faults += faults;
+    }
+
+    fn show(t: Target, w: *Io.Writer) !void {
+        if (t.quiet.count + t.paging.count + t.reads.count == 0) return;
+        try w.writeAll("Target passes    count   mean ms    max ms  CPU/wall    sys %    faults\n");
+        for ([_]Group{ t.quiet, t.paging, t.reads }, [_]Str{ "no page-ins", "page-ins", "explicit reads" }) |g, name| {
+            if (g.count == 0) continue;
+            const cpu = number(g.user_us + g.system_us);
+            try w.print("{s:<14}  {d:6}  {d:8.2}  {d:8.2}  {d:8.2}  {d:7.1}  {d:8}\n", .{
+                name,                               g.count,                                  number(g.ns) / number(g.count) / 1e6, number(g.max_ns) / 1e6,
+                cpu * 1000 / number(@max(1, g.ns)), 100 * number(g.system_us) / @max(1, cpu), g.faults,
+            });
+        }
+    }
+};
+
 const Session = struct {
     lookup: ?usize,
     draft: usize = 0,
@@ -240,6 +284,10 @@ const Session = struct {
     target_head_ns: u64 = 0,
     record_ns: u64 = 0,
     verify_ns: u64 = 0,
+    target: Target = .{},
+    lock_ns: u64 = 0,
+    lock_peak: usize = 0,
+    lock_reason: ?Str = null,
     prompt_tokens: usize = 0,
     prompt: Phase = .{},
     decode: Phase = .{},
@@ -274,6 +322,8 @@ pub const Trace = struct {
     check: bool,
     start_time: Io.Timestamp = undefined,
     logits: ?[]f32 = null,
+    usage: ?host.Usage = null,
+    read_bytes: usize = 0,
 
     pub fn start(t: *Trace, e: *Engine, tokens: usize, budget: usize) void {
         const s = t.result;
@@ -282,6 +332,19 @@ pub const Trace = struct {
         s.batch = e.batch;
         s.prompt.begin(e);
         t.start_time = Io.Timestamp.now(e.pool.io, .awake);
+    }
+
+    pub fn beginTarget(t: *Trace, e: *Engine) void {
+        e.head_ns = &t.result.target_head_ns;
+        t.read_bytes = e.weights.read_bytes + e.cache.spill_read;
+        t.usage = host.Usage.read();
+    }
+
+    pub fn endTarget(t: *Trace, e: *const Engine, ns: u64) void {
+        t.result.verify_ns += ns;
+        const before = t.usage orelse return;
+        const after = host.Usage.read() orelse return;
+        t.result.target.add(ns, e.weights.read_bytes + e.cache.spill_read != t.read_bytes, before, after);
     }
 
     pub fn draw(t: *Trace, e: *Engine, id: u32, piece: ?Str) void {
@@ -300,6 +363,8 @@ pub const Trace = struct {
     pub fn finish(t: *Trace, e: *Engine, dump: ?[]f32, passes: usize, accepted: usize, proposed: usize) !void {
         const s = t.result;
         s.decode.finish(e, t.start_time);
+        s.lock_peak = e.weights.locks.peak;
+        s.lock_reason = e.weights.locks.reason;
         s.decode.passes = passes;
         s.accepted = accepted;
         s.proposed = proposed;
@@ -575,6 +640,17 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
             number(s.draft_head_ns) / unit, number(s.target_head_ns) / unit,
         });
     }
+    try s.target.show(w);
+    if (s.lock_ns != 0 or s.lock_reason != null or s.lock_peak != 0) {
+        try w.print("Locked MiB at decode start/end   target {d}/{d}   draft {d}/{d}   setup {d:.1} ms\n", .{
+            (s.prompt.locked -| s.prompt.draft_locked) >> 20, (s.decode.locked -| s.decode.draft_locked) >> 20,
+            s.prompt.draft_locked >> 20,                      s.decode.draft_locked >> 20,
+            number(s.lock_ns) / 1e6,
+        });
+        if (s.lock_reason) |reason| try w.print("Locking stopped   {s}   peak {d:.1} MiB\n", .{
+            reason, number(s.lock_peak) / 1048576,
+        });
+    }
     try w.writeAll("phase   passes         ms  mapped MiB start/low/end   read MiB   wait ms    KV MiB    faults\n");
     inline for (.{ "prompt", "decode" }) |name| {
         const p = @field(s, name);
@@ -763,6 +839,26 @@ test "bench bounds widen with more comparisons and samples stay ordered in the r
     try std.testing.expectEqual(7, stats.lo);
     try std.testing.expectEqual(9, stats.hi);
     try std.testing.expectEqual(50, values[0]);
+}
+
+test "target passes count measured work once, even when streaming and paging overlap" {
+    var t: Target = .{};
+    const start: host.Usage = .{ .faults = 12, .user_us = 100, .system_us = 10 };
+    var end: host.Usage = .{ .faults = 12, .user_us = 140, .system_us = 15 };
+    t.add(20_000, false, start, end);
+    t.add(10_000, false, start, end);
+    end.faults += 4;
+    t.add(35_000, false, start, end);
+    t.add(40_000, true, start, end);
+    try std.testing.expectEqual(2, t.quiet.count);
+    try std.testing.expectEqual(30_000, t.quiet.ns);
+    try std.testing.expectEqual(20_000, t.quiet.max_ns);
+    try std.testing.expectEqual(80, t.quiet.user_us);
+    try std.testing.expectEqual(10, t.quiet.system_us);
+    try std.testing.expectEqual(1, t.paging.count);
+    try std.testing.expectEqual(4, t.paging.faults);
+    try std.testing.expectEqual(1, t.reads.count);
+    try std.testing.expectEqual(4, t.reads.faults);
 }
 
 test "bench compares decisions including stop and pools by elapsed time" {

@@ -236,6 +236,11 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         if (trace) |b| b.result.prompt.passes += 1;
         if (draft) |d| d.record(&e, block.len);
     }
+    if (o.count > 1 and e.weights.useLocks()) {
+        const start = if (trace != null) Io.Timestamp.now(io, .awake) else undefined;
+        e.weights.beginDecode(if (draft) |d| d.dense() else @splat(&.{}));
+        if (trace) |b| b.result.lock_ns = @intCast(start.untilNow(io, .awake).toNanoseconds());
+    }
     e.dump = null;
     if (o.logits) |path| {
         const out = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
@@ -315,11 +320,14 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         }
         proposed += available - 1;
         passes += 1;
+        if (trace) |b| b.beginTarget(&e);
         const start = if (auto or trace != null) Io.Timestamp.now(io, .awake) else undefined;
-        if (trace) |b| e.head_ns = &b.result.target_head_ns;
         try e.forward(block[0..available], .{ .rank = available });
-        if (trace) |b| b.result.verify_ns += @intCast(start.untilNow(io, .awake).toNanoseconds());
-        if (auto) timing.record(e.weights.mapped, available, start.untilNow(io, .awake).toMicroseconds());
+        if (auto or trace != null) {
+            const elapsed = start.untilNow(io, .awake);
+            if (trace) |b| b.endTarget(&e, @intCast(elapsed.toNanoseconds()));
+            if (auto) timing.record(e.weights.mapped, available, elapsed.toMicroseconds());
+        }
     }
     if (trace) |b| return b.finish(&e, dump, passes, accepted, proposed);
     try Io.File.stdout().writeStreamingAll(io, "\n");
@@ -354,6 +362,7 @@ test {
     _ = @import("q4.zig");
     _ = @import("pack.zig");
     _ = @import("weights.zig");
+    _ = @import("locks.zig");
     _ = @import("tune.zig");
 }
 

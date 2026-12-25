@@ -7,6 +7,7 @@ const L = @import("layout.zig");
 const linux = std.os.linux;
 const os = @import("builtin").os.tag;
 const host = @import("host.zig");
+const Locks = @import("locks.zig");
 const q4 = @import("q4.zig");
 const Weights = @This();
 const begin = L.parts[1].start;
@@ -33,9 +34,12 @@ outputs: usize = 0,
 mapped: usize = 0,
 low: usize = 0,
 automatic: ?struct { allocator: std.mem.Allocator, fixed: usize } = null,
+locks: Locks = .{},
+assistant: [2][]const u8 = @splat(&.{}),
 restore: usize = 0,
 passes: usize = 0,
 page_ins: usize = 0,
+target_end: ?usize = null,
 slots: [2]Slot = @splat(.{}),
 reader: ?std.Thread = null,
 cancel: std.atomic.Value(bool) = .init(false),
@@ -111,6 +115,55 @@ fn isMapped(w: *const Weights, id: usize) bool {
     return id < w.cold and !w.streamOutput(id);
 }
 
+// On Darwin leave the sequential target scan pageable. Only DFlash
+// reuses the vocabulary head between passes.
+pub fn useLocks(w: *const Weights) bool {
+    return w.automatic != null and (os == .linux or (os == .macos and w.draft)) and
+        L.page % std.heap.pageSize() == 0;
+}
+
+pub fn beginDecode(w: *Weights, assistant: [2][]const u8) void {
+    if (!w.useLocks()) return;
+    w.locks = Locks.init();
+    if (w.locks.limit == 0) return;
+    w.assistant = assistant;
+    const plan = host.memory(w.io);
+    const fixed = w.automatic.?.fixed;
+    if (plan.budget >= scan_bytes + fixed + 2 * slab) w.recover(plan, fixed);
+    w.balance(plan, true);
+}
+
+fn lockRanges(w: *const Weights, comptime shared_only: bool) Locks.Ranges {
+    var ranges: Locks.Ranges = @splat(&.{});
+    ranges[1..3].* = w.assistant;
+    if (w.mapping) |m| {
+        if (w.isMapped(L.last + 1)) ranges[0] = m.memory[head.start..head.end()];
+        if (!shared_only) for (L.parts[1 .. L.last + 1], 1..) |s, id| {
+            if (w.isMapped(id)) ranges[id + 2] = m.memory[s.start..s.end()];
+        };
+    }
+    return ranges;
+}
+
+fn balance(w: *Weights, plan: host.Plan, comptime grow: bool) void {
+    if (w.locks.limit == 0) return;
+    if (plan.file_limit == 0) return w.locks.stop("memory guard");
+    var ranges = w.lockRanges(os == .macos);
+    // The fixed cost already includes the whole assistant. Charge only
+    // its sparse tables here, since the dense ranges share the lock budget.
+    const fixed = w.automatic.?.fixed -| (w.assistant[0].len + w.assistant[1].len);
+    const buffers = 2 * w.slots[0].bytes.len;
+    const budget = plan.budget -| fixed -| buffers;
+    if (grow) {
+        w.locks.resize(&ranges, budget);
+        // Setup faults include any pages we had to release again.
+        w.page_ins = host.pageIns();
+    } else {
+        w.locks.retain(&ranges, budget);
+    }
+    if (os == .macos) w.locks.limit = @min(w.locks.limit, w.locks.bytes);
+}
+
 fn streaming(w: *Weights, a: std.mem.Allocator) !void {
     if (w.slots[0].bytes.len == 0) {
         for (&w.slots) |*s| s.* = .{ .bytes = try a.alignedAlloc(u8, .fromByteUnits(L.page), slab) };
@@ -161,39 +214,78 @@ fn adjusted(mapped: usize, missing: usize, repeated: usize) usize {
     return mapped -| @max(cut, missing + 2 * slab);
 }
 
+// DFlash reads its own weights and the shared head between target scans.
+// Those faults say nothing about whether the target layers stayed resident.
+pub fn endTarget(w: *Weights) void {
+    w.stop();
+    if (w.draft and w.automatic != null) w.target_end = host.pageIns();
+}
+
+fn targetFaults(w: *Weights, now: usize) usize {
+    const end = w.target_end orelse now;
+    const faults = end -| w.page_ins;
+    w.page_ins = now;
+    return if (w.passes >= 2) faults else 0;
+}
+
 fn adapt(w: *Weights) !void {
     if (os != .macos and os != .linux) return;
-    if (w.cold <= 1) return;
     const auto = w.automatic orelse return;
-    const now = host.pageIns();
-    const repeated = if (w.passes >= 2) (now -| w.page_ins) * std.heap.pageSize() else 0;
-    w.page_ins = now;
+    // Sample before unlocking. Darwin's counters may still include the
+    // wired pages for a while after munlock.
+    const pressure = w.locks.bytes != 0 and !host.normalPressure();
+    const ceiling = if (pressure) blk: {
+        const plan = host.includingLocked(w.io, w.locks.bytes);
+        w.locks.stop("memory pressure");
+        break :blk plan.budget -| auto.fixed -| 2 * slab;
+    } else std.math.maxInt(usize);
+    // A fully streamed pass can still have a mapping to recover after unlock.
+    if (w.cold <= 1 and w.locks.limit == 0 and w.restore <= w.mapped) return;
+    const repeated = w.targetFaults(host.pageIns()) * std.heap.pageSize();
     defer w.passes += 1;
     const mapped = w.mapped;
-    const check = w.restore > mapped and w.passes % 16 == 4;
+    const can_grow = repeated <= mapped / 256;
+    const pinned = os == .macos and w.locks.bytes != 0;
+    const check = pressure or (pinned and !can_grow) or
+        ((w.restore > mapped or w.locks.limit != 0) and w.passes % 16 == 4);
     if (!check and w.passes % 16 != 1 and repeated <= mapped / 8) return;
     const missing = w.missingBytes(check);
-    const budget = adjusted(mapped, missing orelse 0, repeated);
+    const budget = @min(ceiling, adjusted(mapped, missing orelse 0, repeated));
+    // Darwin can evict target layers while system pressure is still normal.
+    // Let the OS reclaim the shared head and draft for the rest of the session.
+    if (pinned and (!can_grow or budget < mapped)) w.locks.stop("target paging");
     if (budget < mapped) {
         if (w.cold == L.parts.len) try w.streaming(auto.allocator);
         w.split(budget);
         w.low = @min(w.low, w.mapped);
         w.passes = 0;
-    } else if (check and missing == 0 and repeated <= mapped / 256) {
-        w.recover(host.memory(w.io), auto.fixed);
+        if (!pressure and w.locks.limit != 0) w.balance(host.includingLocked(w.io, w.locks.bytes), os != .macos);
+    } else if (check and !pressure) {
+        const plan = host.includingLocked(w.io, w.locks.bytes);
+        if ((missing == 0 or w.cold <= 1) and can_grow) w.recover(plan, auto.fixed);
+        w.balance(plan, os != .macos);
     }
 }
 
 pub fn report(w: *const Weights, planned: usize, label: []const u8) void {
     const gap = if (label.len == 0) "" else "  ";
+    if (w.locks.bytes != 0) std.debug.print("{s}{s}locked {d} MiB including {d} MiB draft\n", .{ label, gap, w.locks.bytes >> 20, w.locks.draftBytes() >> 20 });
     if (w.low < planned) std.debug.print("{s}{s}auto reduced mapped weights from {d} to {d} MiB\n", .{ label, gap, planned >> 20, w.low >> 20 });
     if (w.mapped > w.low) std.debug.print("{s}{s}auto restored mapped weights from {d} to {d} MiB\n", .{ label, gap, w.low >> 20, w.mapped >> 20 });
 }
 
-// Try once per session, between passes. Require normal memory pressure
-// and space for the whole target including KV, draft and both slabs.
+// Only try an optimistic full restore once. For partial recovery bring
+// back just the sections we can protect against another eviction.
 fn recover(w: *Weights, plan: host.Plan, fixed: usize) void {
-    if (w.restore <= w.mapped or !plan.fits(fixed, w.restore +| fixed +| 2 * slab)) return;
+    if (w.restore <= w.mapped or plan.file_limit == 0) return;
+    if (!plan.fits(fixed, w.restore +| fixed +| 2 * slab)) {
+        // Grow a prefix without reshuffling the interleaved outputs of
+        // a near-fit scan on each small change in available memory.
+        const target = w.locks.limit -| (w.assistant[0].len + w.assistant[1].len);
+        const room = @min(target, plan.budget -| fixed -| 2 * slab);
+        if (w.outputs == 0 and room > w.mapped) w.split(@min(room, w.restore));
+        return;
+    }
     w.split(w.restore);
     if (os == .macos and w.cold == L.parts.len) _ = std.c.fcntl(w.file.handle, std.c.F.NOCACHE, @as(c_int, 0));
     w.restore = 0;
@@ -219,6 +311,7 @@ pub fn layerBytes(w: *const Weights) usize {
 
 pub fn deinit(w: *Weights) void {
     w.stop();
+    w.locks.release();
     if (os == .linux) if (w.direct) |fd| {
         _ = linux.close(fd);
     };
@@ -343,6 +436,18 @@ test "unavailable native mapping does not copy the file" {
     try std.testing.expect(try map(native.io(), file, scan_bytes) == null);
 }
 
+test "page-ins between target scans do not shrink the mapping" {
+    var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128 };
+    w.passes = 2;
+    w.page_ins = 100;
+    w.target_end = 123;
+    try std.testing.expectEqual(23, w.targetFaults(123 + 85_622));
+    // Lock setup can move the baseline past the end of prefill.
+    try std.testing.expectEqual(0, w.targetFaults(100_000));
+    w.target_end = null;
+    try std.testing.expectEqual(7, w.targetFaults(100_007));
+}
+
 test "M3 page-ins shrink a thrashing scan but keep a stable partial mapping" {
     const full = 13_673_177_600;
     const partial = 12247 << 20;
@@ -380,6 +485,30 @@ test "recover expands a prefix mapping to the full scan when the file limit allo
     w.recover(plan, fixed);
     try std.testing.expectEqual(scan_bytes, w.mapped);
     try std.testing.expect(w.isMapped(L.last + 1));
+    const shared = w.lockRanges(true);
+    try std.testing.expectEqual(head.len, shared[0].len);
+    for (shared[3..]) |range| try std.testing.expectEqual(0, range.len);
+}
+
+test "partial recovery needs both memory and lock allowance" {
+    var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128, .draft = true };
+    w.restore = scan_bytes;
+    w.split(3 << 30);
+    const old = w.mapped;
+    const fixed = 2 << 30;
+    const budget = 7 << 30;
+    var plan = host.Plan{ .available = budget, .budget = budget, .file_limit = budget };
+    w.locks.limit = 8 << 20;
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(old, w.mapped);
+    w.locks.limit = budget;
+    plan.file_limit = 0;
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(old, w.mapped);
+    plan.file_limit = budget;
+    w.recover(plan, fixed);
+    try std.testing.expect(w.mapped > old and w.mapped + fixed + 2 * slab <= budget);
+    try std.testing.expect(w.hot_head and w.restore == scan_bytes);
 }
 
 test "a near-fit scan can recover once without reallocating the reader" {

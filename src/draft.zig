@@ -165,6 +165,14 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File) !Draft {
     };
 }
 
+// The two transition tables between these ranges use only a few rows per draw.
+pub fn dense(d: *const Draft) [2][]const u8 {
+    if (d.map.section == null) return @splat(&.{});
+    const start = @offsetOf(Packed, "shared") + @offsetOf(Shared, "previous");
+    const end = @offsetOf(Packed, "shared") + @offsetOf(Shared, "hidden_norm");
+    return .{ d.map.memory[0..start], d.map.memory[std.mem.alignBackward(usize, end, std.heap.pageSize())..] };
+}
+
 pub fn reset(d: *Draft, a: std.mem.Allocator, capacity: usize) !usize {
     d.count = 0;
     d.history = try a.alloc(Pair, 5 * @min(capacity, L.window));

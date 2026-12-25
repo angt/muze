@@ -7,17 +7,27 @@ const is_linux = builtin.os.tag == .linux;
 pub const max_workers = 128;
 pub const any: u16 = 65535;
 
+pub const Usage = struct {
+    faults: usize,
+    user_us: u64,
+    system_us: u64,
+
+    fn micros(t: anytype) u64 {
+        return @intCast(t.sec * std.time.us_per_s + t.usec);
+    }
+
+    pub fn read() ?Usage {
+        if (!is_linux and !mac) return null;
+        const os = if (is_linux) linux else std.c;
+        var u: os.rusage = undefined;
+        if (os.getrusage(os.rusage.SELF, &u) != 0) return null;
+        return .{ .faults = @intCast(@max(0, u.majflt)), .user_us = micros(u.utime), .system_us = micros(u.stime) };
+    }
+};
+
 // Process major faults. Darwin includes page-ins from mapped weights.
 pub fn pageIns() usize {
-    if (is_linux) {
-        var u: linux.rusage = undefined;
-        if (linux.getrusage(linux.rusage.SELF, &u) != 0) return 0;
-        return @intCast(@max(0, u.majflt));
-    }
-    if (!mac) return 0;
-    var u: std.c.rusage = undefined;
-    if (std.c.getrusage(std.c.rusage.SELF, &u) != 0) return 0;
-    return @intCast(@max(0, u.majflt));
+    return if (Usage.read()) |u| u.faults else 0;
 }
 
 fn totalRam() usize {
@@ -82,6 +92,13 @@ const VM = extern struct {
         const locked = @as(usize, v.wired) + v.compressor;
         return @min(reclaim * page, total -| locked * page);
     }
+
+    // Account for our file pages as if they were still pageable.
+    fn credit(v: *VM, pages: usize) void {
+        const own = @min(v.wired, pages);
+        v.wired -= own;
+        v.external += own;
+    }
 };
 
 pub const Plan = struct {
@@ -140,16 +157,44 @@ test "Darwin can map the full M3 scan without raising the KV budget" {
     }
 }
 
-pub fn memory(io: Io) Plan {
+test "locking our file cache does not reduce the next Darwin budget" {
+    const page = 16384;
+    const total = 24 << 30;
+    var vm = std.mem.zeroes(VM);
+    vm.wired = (3 << 30) / page;
+    vm.external = (15 << 30) / page;
+    const before = macPlan(vm, total, page, true);
+    const pages = (12 << 30) / page;
+    vm.wired += pages;
+    vm.external -= pages;
+    vm.credit(pages);
+    try std.testing.expectEqual(before, macPlan(vm, total, page, true));
+    try std.testing.expectEqual(0, macPlan(vm, total, page, false).file_limit);
+}
+
+pub fn normalPressure() bool {
     // Darwin exports the dispatch flag NOTE_MEMORYSTATUS_PRESSURE_NORMAL (1).
     // Missing sysctls return zero and retain the conservative plan.
-    if (mac) return macPlan(VM.readHost(), totalRam(), std.heap.pageSize(), sys("kern.memorystatus_vm_pressure_level") == 1);
+    return !mac or sys("kern.memorystatus_vm_pressure_level") == 1;
+}
+
+pub fn memory(io: Io) Plan {
+    return includingLocked(io, 0);
+}
+
+pub fn includingLocked(io: Io, locked: usize) Plan {
+    if (mac) {
+        const page = std.heap.pageSize();
+        var stats = VM.readHost();
+        if (stats) |*v| v.credit(locked / page);
+        return macPlan(stats, totalRam(), page, normalPressure());
+    }
     if (!is_linux) {
         const total = totalRam();
         const budget = total * 2 / 3;
         return .{ .available = total, .budget = budget };
     }
-    const free = mem(io, "MemAvailable:");
+    const free = mem(io, "MemAvailable:") + locked;
     var buf: [64]u8 = undefined;
     const limit = number(read(io, "/sys/fs/cgroup/memory.max", &buf));
     var avail = free;
@@ -160,7 +205,7 @@ pub fn memory(io: Io) Plan {
         const s = read(io, "/sys/fs/cgroup/memory.stat", &stats);
         const key = "inactive_file ";
         const cache = if (std.mem.find(u8, s, key)) |i| number(s[i + key.len ..]) else 0;
-        avail = @min(free, limit -| (used -| cache));
+        avail = @min(free, limit -| (used -| cache -| locked));
     }
     return .{
         .available = avail,
