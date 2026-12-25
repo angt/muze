@@ -140,8 +140,10 @@ pub const Dot = enum(u8) {
     }
 
     pub fn supports(d: Dot, mode: Mode) bool {
-        if (!d.available() or !mode.supports(d.bytes())) return false;
-        if (mode == .half8) return d == .vnni256;
+        if (!d.available()) return false;
+        // SDOT half8 is a verification override, never a phase default.
+        if (mode == .half8) return d == .vnni256 or d == .sdot;
+        if (!mode.supports(d.bytes())) return false;
         if (mode == .masked) return d == .vnni256 or d == .vnni512;
         if (mode == .mm4 or mode.mm8Tokens() != 0) return d == native(16);
         return true;
@@ -452,6 +454,22 @@ pub const Stripe = extern struct {
                 if (ahead != 0 and batch == 1 and g + ahead < groups.len) {
                     const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
                     inline for (0..4 / step) |j| @prefetch(&groups[g + ahead].codes[4 * i + j * step], .{});
+                }
+                // Eight tokens by eight rows use 16 accumulators. Consume one
+                // nibble at a time so only eight activation vectors stay live.
+                if (path == .sdot and batch == 8) {
+                    inline for (.{ 1, 0 }) |high| inline for (0..4) |j| {
+                        inline for (0..blocks) |z| {
+                            const w: W = group.codes[4 * i + j][start * 4 + z * n ..][0..n].*;
+                            const codes = if (high == 1) w >> @splat(4) else w & @as(W, @splat(15));
+                            inline for (0..batch) |b| {
+                                const q = x[b].q[g * 256 + i * 16 + high * 128 ..];
+                                const acc = &a[b][z][0];
+                                acc.* = madd(path, n, acc.*, codes, broadcast(n, q[0..16], j));
+                            }
+                        }
+                    };
+                    continue;
                 }
                 inline for (0..4) |j| {
                     inline for (0..blocks) |z| {

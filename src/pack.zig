@@ -527,7 +527,7 @@ test "short verification kernels match planar projections including tails" {
     for ([_]usize{ 1, 2, 3, 4, 7, 8, 12, 15, 16, 24, 32 }) |n| {
         pool.run(Pool.matrix(k, q4.Dot.native(q4.width), .stripe2, 0, 32, 16, &planar, inputs[0..n], &y, rows));
         inline for (.{ q4.Mode.stripe4, .half8, .mm4, .mm8_16 }) |mode| {
-            const path = comptime if (mode == .half8) q4.Dot.vnni256 else q4.Dot.native(16);
+            const path = comptime if (mode == .half8 and !q4.Dot.sdot.available()) q4.Dot.vnni256 else q4.Dot.native(16);
             if (comptime !path.supports(mode)) continue;
             @memset(&z, std.math.nan(f32));
             pool.run(Pool.matrix(k, path, mode, 0, 32, null, &striped, inputs[0..n], &z, rows));

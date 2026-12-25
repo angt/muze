@@ -204,19 +204,20 @@ const Plan = extern struct {
         return std.meta.eql(p.pairPick(), prior.pairPick()) and std.meta.eql(p.teams(), prior.teams());
     }
 
-    fn validKernel(p: Plan, j: Kernel) bool {
+    fn validKernel(p: Plan, j: Kernel, width: usize) bool {
         if (j.workers == 0) return std.meta.eql(j, Kernel{});
         if (!j.dot.supports(j.mode) or (j.mode == .planar) != (p.decode.mode == .planar)) return false;
+        if (j.dot == .sdot and j.mode == .half8 and width != 8) return false;
         if (!std.math.isPowerOfTwo(j.rows) or j.rows < (if (j.mode == .planar) @as(u8, 8) else 16) or j.rows > 128) return false;
         return std.mem.findScalar(u8, j.mode.prefetches(), j.prefetch) != null;
     }
 
     fn valid(p: Plan, h: *const Host) bool {
-        for (p.verify) |job| if (!p.validKernel(job) or job.prefetch != 0) return false;
+        for (p.verify, Schedule.widths) |job, n| if (!p.validKernel(job, n) or job.prefetch != 0) return false;
         if (p.teamSize() > h.threads()) return false;
         for (p.profiles, 0..) |profile, i| {
             for (profile.jobs, Schedule.stages) |j, stage| {
-                if (!p.validKernel(j)) return false;
+                if (!p.validKernel(j, 0)) return false;
                 if (j.workers == 0) continue;
                 if (i == 2 and stage == .head or i != 0 and j.prefetch != 0 or i != 2 and j.mode.mm8Tokens() != 0) return false;
             }
@@ -843,7 +844,8 @@ const TrialGraph = struct {
         const g = t.graphs[i];
         if (t.check == .decode_pin or t.check == .prompt_pin) place(t.host, g.plan.pin);
         inline for (Schedule.widths) |n| {
-            if (t.check == verifyCheck(n)) return g.run(n, Graph.cycle, Graph.cycle_rows);
+            if (t.check == verifyCheck(n) or (n == 8 and t.check == .verify8_sdot))
+                return g.run(n, Graph.cycle, Graph.cycle_rows);
         }
         return switch (t.check) {
             .prompt, .prompt_pin => g.prefill(),
@@ -879,7 +881,8 @@ fn improves(tests: *Paired, h: *const Host, g: *Graph, next: *Graph, check: Pair
     var b = Pool{ .io = g.pool.io };
     try before.startPool(&a, h);
     defer a.stop();
-    const shared = std.meta.eql(p.teams(), q.teams());
+    // The SDOT trial repeats the incumbent's team in the width-eight slot.
+    const shared = check == .verify8_sdot or std.meta.eql(p.teams(), q.teams());
     if (shared) {
         after.pool = &a;
         after.cache.pool = &a;
@@ -994,6 +997,7 @@ fn nominate(f: Fixture, pool: *Pool, stage: Stage, base: Kernel, current: Kernel
         var time: i64 = std.math.maxInt(i64);
         for (modes) |mode| {
             if ((mode == .planar) != (base.mode == .planar) or !dot.supports(mode)) continue;
+            if (dot == .sdot and mode == .half8) continue; // Tested directly in tuneVerify.
             if (n == 1 and mode != .planar and mode != .stripe2 and mode != .masked and mode != .ahead) continue;
             if (n > 1 and !promptMode(mode, @intCast(n)) and !(n >= 8 and mode == .mm8_16)) continue;
             if (n == 2 and mode != .planar and mode != .stripe2) continue;
@@ -1062,6 +1066,23 @@ fn verifyCheck(comptime n: usize) Paired.Check {
     return @field(Paired.Check, std.fmt.comptimePrint("verify{d}", .{n}));
 }
 
+fn verifyDigest(g: *Graph, n: usize) u64 {
+    _ = g.run(n, Graph.cycle, Graph.cycle_rows);
+    return std.hash.Wyhash.hash(g.work.digest(.head), std.mem.sliceAsBytes(g.block.x[0..n]));
+}
+
+fn confirmVerify(tests: *Paired, h: *const Host, g: *Graph, comptime i: usize, job: Kernel, check: Paired.Check) !void {
+    if (std.meta.eql(job, g.plan.verify[i])) return;
+    var proposed = g.plan.*;
+    proposed.verify[i] = job;
+    var other = g.*;
+    other.plan = &proposed;
+    const n = Schedule.widths[i];
+    const expected = verifyDigest(g, n);
+    if (verifyDigest(&other, n) != expected) return error.VerifyOutputMismatch;
+    if (try improves(tests, h, g, &other, check)) g.plan.verify[i] = job;
+}
+
 // Screen on the dominant gate/up pair. Confirm the whole local/global
 // cycle, including down projection, attention and its share of the head.
 fn tuneVerify(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !void {
@@ -1087,16 +1108,17 @@ fn tuneVerify(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !
         // A prefetch hint is only consumed by a one-token remainder.
         if (best.mode == .ahead or best.mode == .masked) best.mode = .stripe2;
         best.prefetch = 0;
-        var proposed = plan.*;
-        proposed.verify[i] = if (std.meta.eql(best, base)) .{} else best;
-        if (!std.meta.eql(proposed.verify[i], saved)) {
-            var other = g.*;
-            other.plan = &proposed;
-            _ = g.run(n, Graph.cycle, Graph.cycle_rows);
-            const expected = g.work.digest(.head);
-            _ = other.run(n, Graph.cycle, Graph.cycle_rows);
-            if (other.work.digest(.head) != expected) return error.VerifyOutputMismatch;
-            if (try improves(tests, h, g, &other, verifyCheck(n))) plan.verify[i] = proposed.verify[i];
+        try confirmVerify(tests, h, g, i, if (std.meta.eql(best, base)) .{} else best, verifyCheck(n));
+
+        // Challenge the selected Q2 graph without adding a worker boundary.
+        if (n == 8 and q4.Dot.sdot.available() and base.mode != .planar) {
+            const pick = if (plan.verify[i].workers != 0) plan.verify[i] else base;
+            try confirmVerify(tests, h, g, i, .{
+                .dot = .sdot,
+                .mode = .half8,
+                .rows = pick.rows,
+                .workers = pick.workers,
+            }, .verify8_sdot);
         }
     }
 }
@@ -1574,6 +1596,19 @@ test "verification preserves untested widths and validates its team and layout" 
     job.mode = .mm8_16;
     try std.testing.expectEqual(Mode.stripe4, job.short().mode);
     try std.testing.expectEqual(Mode.mm8_16, job.mode);
+}
+
+test "SDOT half8 is only valid for Q2 verification at width eight" {
+    const h = Host{ .performance = 4, .page = 4096 };
+    var p = Plan.initial(&h);
+    const tile = Kernel{ .dot = .sdot, .mode = .half8, .rows = 128, .workers = 4 };
+    for (Schedule.widths, &p.verify) |n, *job| {
+        job.* = tile;
+        try std.testing.expectEqual(n == 8 and q4.Dot.sdot.available(), p.valid(&h));
+        job.* = .{};
+    }
+    p.profiles[2].jobs[0] = tile;
+    try std.testing.expect(!p.valid(&h));
 }
 
 test "I8MM token tiles fit the selected prompt schedule" {
