@@ -14,8 +14,6 @@ pub const Job = struct {
     packed_rows: usize = 0,
     x: []const q4.Input = &.{},
     vectors: []const f32 = &.{},
-    scales: []const f16 = &.{},
-    offsets: []const f16 = &.{},
     out: []f32,
     stride: usize,
     count: usize,
@@ -81,8 +79,8 @@ pub const Mode = q4.Mode;
 pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, comptime ahead: usize, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
     const reuse = switch (mode) {
         .stripe2, .masked, .ahead => 2,
-        .stripe8 => 8,
-        .stripe4, .half4, .mm4, .mm8, .mm8_16, .mm8_32, .mm8_128, .planar => 4,
+        .stripe8, .half8, .mm8, .mm8_16, .mm8_32, .mm8_128 => 8,
+        .stripe4, .half4, .mm4, .planar => 4,
         _ => unreachable,
     };
     const row_bytes = k / 256 * 132;
@@ -106,7 +104,8 @@ pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, com
             const groups = std.mem.bytesAsSlice(q4.Stripe, @as([]align(2) const u8, @alignCast(j.data)));
             var done: usize = 0;
             const tokens_per_tile = comptime mode.mm8Tokens();
-            if (tokens_per_tile != 0 and j.x.len >= q4.min_prefill) {
+            // Only materialize an unpacked tile when at least two octets share it.
+            if (tokens_per_tile != 0 and j.x.len >= 16) {
                 const lo = first / 16 * (k / 256);
                 const hi = end / 16 * (k / 256);
                 done = q4.Stripe.mm8(k, tokens_per_tile, groups[lo..hi], j.x, j.out[first..], j.stride);

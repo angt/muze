@@ -42,7 +42,20 @@ pub const Kernel = extern struct {
         return .{ .dot = q4.Dot.native(phase.bytes), .mode = @field(q4.Mode, phase.mode), .rows = phase.rows, .workers = phase.workers, .prefetch = prefetch };
     }
 
-    pub fn job(comptime kernel: Kernel, comptime k: usize, comptime head: bool, rows: u8, workers: u8, tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Pool.Job {
+    // Until a small-batch trial wins, preserve the pre-existing stripe4
+    // path for short inputs on machines with a tiled prompt kernel.
+    pub fn short(k: Kernel) Kernel {
+        var result = k;
+        if (result.mode.mm8Tokens() != 0) result.mode = .stripe4;
+        return result;
+    }
+
+    fn from(comptime j: anytype) Kernel {
+        if (j.workers == 0) return .{};
+        return .{ .dot = @field(q4.Dot, j.isa), .mode = @field(q4.Mode, j.mode), .rows = j.rows, .workers = j.workers, .prefetch = j.prefetch };
+    }
+
+    pub fn job(comptime kernel: Kernel, comptime k: usize, head: bool, rows: u8, workers: u8, tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Pool.Job {
         const count = data.len / (k / 256 * 132);
         const min: usize = if (tile == null) 16 else 8;
         var block: usize = @max(min, rows);
@@ -62,9 +75,7 @@ pub const Profile = extern struct {
     pub fn from(comptime p: anytype) Profile {
         var result: Profile = .{};
         if (@hasField(@TypeOf(p), "jobs")) {
-            for (&result.jobs, p.jobs) |*k, j| {
-                if (j.workers != 0) k.* = .{ .dot = @field(q4.Dot, j.isa), .mode = @field(q4.Mode, j.mode), .rows = j.rows, .workers = j.workers, .prefetch = j.prefetch };
-            }
+            for (&result.jobs, p.jobs) |*k, j| k.* = Kernel.from(j);
             for (&result.teams, p.teams) |*team, n| team.* = @intCast(n);
         }
         return result;
@@ -85,33 +96,58 @@ pub const Profile = extern struct {
     pub fn print(p: Profile, w: *std.Io.Writer) !void {
         for (stages, p.jobs) |stage, k| {
             if (k.workers == 0) continue;
-            try w.print("        {s:<7}  {s:<8} {d:3} workers  {s}  {d} rows  prefetch {d}\n", .{ @tagName(stage), k.isa(false), k.workers, @tagName(k.mode), k.rows, k.prefetch });
+            try w.print("          {s:<7}  {s:<8} {d:3} workers  {s}  {d} rows  prefetch {d}\n", .{ @tagName(stage), k.isa(false), k.workers, @tagName(k.mode), k.rows, k.prefetch });
         }
         inline for (attention, p.teams) |name, workers| {
-            if (workers != 0) try w.print("        {s:<7}           {d:3} workers\n", .{ name, workers });
+            if (workers != 0) try w.print("          {s:<7}           {d:3} workers\n", .{ name, workers });
         }
     }
 };
 
+// Only override widths that beat the normal phase on this host.
+pub const widths = [_]usize{ 4, 8, 12, 16 };
+pub const Verify = [widths.len]Kernel;
+
+pub fn verification(comptime t: type) Verify {
+    var result: Verify = @splat(.{});
+    if (@hasDecl(t, "verify")) {
+        for (&result, t.verify) |*k, j| k.* = Kernel.from(j);
+    }
+    return result;
+}
+
+pub fn teamSize(comptime t: type, n: usize) usize {
+    inline for (widths, comptime verification(t)) |width, k| {
+        if (k.workers != 0 and n == width) return k.workers;
+    }
+    return t.phase(n).workers;
+}
+
 pub fn start(pool: *Pool, comptime t: type) !void {
-    const teams = comptime blk: {
-        var ids: [phases.len * (1 + stages.len + attention.len)]usize = undefined;
-        var i: usize = 0;
-        for (phases) |name| {
-            const phase = @field(t, name);
-            const profile = Profile.from(phase);
-            ids[i] = phase.workers;
-            i += 1;
-            for (profile.jobs) |job| {
-                ids[i] = job.workers;
-                i += 1;
-            }
-            for (profile.teams) |n| {
-                ids[i] = n;
-                i += 1;
-            }
-        }
-        break :blk ids;
-    };
+    const profiles = comptime [3]Profile{ Profile.from(t.decode), Profile.from(t.pair), Profile.from(t.prompt) };
+    const teams = comptime boundaries(t.decode.workers, t.prompt.workers, profiles, verification(t));
     try pool.startTeams(&t.cores, &teams);
+}
+
+pub const Boundaries = [2 + widths.len + phases.len * (stages.len + attention.len)]usize;
+
+pub fn boundaries(decode: usize, prompt: usize, profiles: [3]Profile, verify: Verify) Boundaries {
+    var ids: Boundaries = undefined;
+    ids[0..2].* = .{ decode, prompt };
+    var i: usize = 2;
+    for (profiles) |profile| {
+        for (profile.jobs) |job| {
+            ids[i] = job.workers;
+            i += 1;
+        }
+        for (profile.teams) |n| {
+            ids[i] = n;
+            i += 1;
+        }
+    }
+    for (verify) |job| {
+        ids[i] = job.workers;
+        i += 1;
+    }
+    return ids;
 }

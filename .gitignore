@@ -3,4 +3,5 @@ zig-out/
 zig-pkg/
 *.bin
 *.assistant
+*.assistant.q2
 *.f32

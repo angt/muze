@@ -6,6 +6,7 @@ const tune = @import("tune");
 const Schedule = @import("schedule.zig");
 const Tuner = @import("tune.zig");
 const Engine = @import("engine.zig");
+const Draft = @import("draft.zig");
 const host = @import("host.zig");
 const Micro = @import("micro.zig");
 const Pool = @import("pool.zig");
@@ -13,8 +14,8 @@ const Bench = @This();
 const Str = []const u8;
 
 pub const usage = std.fmt.comptimePrint(
-    \\muze bench [CASE ...] [--runs N] [--json]
-    \\muze bench chat [--prompt TEXT] [-n N] [--seed N] [--ram MiB] [--model FILE]
+    \\muze bench [CASE ...] [--runs N] [--json | --save FILE]
+    \\muze bench chat [--prompt TEXT] [-n N] [--seed N | --greedy] [--ram MiB] [--model FILE]
     \\muze bench --compare FILE [--model FILE]
     \\
     \\Offline by default. Name kernels or run the standard suite.
@@ -24,34 +25,43 @@ pub const usage = std.fmt.comptimePrint(
     \\  layer  eight projections           pair     same layer for two positions
     \\  head   rank 19,968 vocabulary rows local    local attention at 2K
     \\  global global attention at 32K     prefill  gate for 512 tokens in tuned batches
+    \\  topk   202,048 scores on one core  sample   128 top-p draws from top-64 lists
     \\  local256 and global256 run the same attention at 256 tokens
     \\  Optional cases for 2 and 16 queries at 2K local and 32K global
     \\    local_pair  global_pair  local_prompt  global_prompt
+    \\  verify4  verify8  verify12  verify16   layer projections at each width
+    \\  draft_head   full draft head for --draft 4
     \\
     \\Chat uses a local model. Run 'muze download' first.
     \\Use --lookup 0|2 to override auto lookup. Defaults to seed 42 and 16 tokens.
-    \\Use 'muze check' to verify generation.
+    \\Use --draft N for DFlash-2 with a local assistant. Use 'muze check' to verify generation.
     \\
     \\--runs N        Repeat kernels (default {d}) or sessions (default 1)
-    \\--json          Write a report including the prompt and sampled IDs for chat
+    \\--save FILE     Show results and save a new report for --compare
+    \\--json          Print the report as JSON. Chat reports include the prompt and IDs.
     \\--compare FILE  Replay a saved report and verify outputs
     \\
 , .{@import("paired.zig").count});
 
 pub const check_usage =
-    \\muze check [--prompt TEXT] [-n N] [--seed N] [--ram MiB] [--model FILE]
+    \\muze check [--prompt TEXT] [-n N] [--seed N | --greedy] [--ram MiB] [--model FILE]
     \\muze check --compare FILE [--model FILE]
     \\
     \\Compare first logits for split and whole prompts, then token IDs and text
-    \\for serial and paired generation. Run 'muze download' first.
+    \\for serial and speculative generation. Run 'muze download' first.
+    \\
+    \\--draft N       Check DFlash-2 with a local assistant (2..16 tokens)
+    \\--lookup 2      Try matching history first with --draft
     \\
     \\-n N            Maximum new tokens (minimum 3, default 16)
     \\--prompt TEXT   Use a custom prompt
     \\--seed N        Sampling seed (default 42)
+    \\--greedy        Always take the highest score
     \\--ram MiB       Memory budget (default auto)
     \\--model FILE    Local model (default muze.bin)
     \\--runs N        Repeat both checks (default 1)
-    \\--json          Write a report including the prompt and sampled IDs
+    \\--save FILE     Show results and save a new report for --compare
+    \\--json          Print the report as JSON, including the prompt and sampled IDs
     \\--compare FILE  Replay a saved check and verify outputs
     \\
 ;
@@ -64,19 +74,35 @@ const Settings = struct {
     runs: u8,
     prompt: Str = "Return a JSON array with three objects for Paris, London and Rome. Give each a city and country key. Return only JSON.",
     count: usize = 16,
-    seed: u64 = 42,
+    seed: ?u64 = null,
     ram: ?usize = null,
     lookup: ?usize = null,
+    draft: usize = 0,
+    // Older reports may include a draft vocabulary limit. Only replay full runs.
+    shortlist: ?usize = null,
 
     fn validate(s: Settings) !void {
         if (s.runs == 0) return error.InvalidRuns;
         if (s.count == 0 or s.count > L.limit) return error.BadTokenCount;
-        if (s.lookup) |n| if (s.mode != .chat or (n != 0 and n != 2)) return error.InvalidLookup;
+        if (s.draft != 0 and (s.mode == .micro or s.draft < 2 or s.draft > 16)) return error.BadBlockSize;
+        if ((s.shortlist orelse 0) != 0) return error.IncompatibleReport;
+        if (s.lookup) |n| {
+            const combined = s.mode == .check and s.draft != 0 and n == 2;
+            if (!combined and (s.mode != .chat or (n != 0 and n != 2))) return error.InvalidLookup;
+        }
         if (s.mode == .check and s.count < 3) return error.CheckNeedsThreeTokens;
         if ((s.mode == .micro) != (s.cases.len != 0)) return error.InvalidCase;
         for (s.cases, 0..) |name, i| {
             if (std.mem.findScalar(Micro.Case, s.cases[0..i], name) != null) return error.DuplicateCase;
         }
+    }
+
+    fn session(s: Settings, i: usize) Session {
+        if (s.mode == .check) {
+            if (i % 2 == 0) return .{ .lookup = 0 };
+            if (s.draft == 0) return .{ .lookup = 2 };
+        }
+        return .{ .lookup = s.lookup, .draft = s.draft };
     }
 
     fn sessions(s: Settings) usize {
@@ -91,6 +117,7 @@ const Settings = struct {
 settings: Settings,
 model: Str = "muze.bin",
 json: bool = false,
+save: ?Str = null,
 compare: ?Str = null,
 
 pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
@@ -107,6 +134,7 @@ pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
     var n: usize = 0;
     var configured = s.mode == .chat;
     var model = false;
+    var greedy = false;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (!std.mem.startsWith(u8, arg, "-")) {
@@ -115,18 +143,25 @@ pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
             configured = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--greedy")) {
+            if (s.mode == .micro) return error.ModelOption;
+            greedy = true;
+            configured = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--json")) {
             b.json = true;
             continue;
         }
-        const Key = enum { @"--runs", @"--compare", @"--model", @"--ram", @"--prompt", @"--seed", @"--lookup", @"-n" };
+        const Key = enum { @"--runs", @"--save", @"--compare", @"--model", @"--ram", @"--prompt", @"--seed", @"--lookup", @"--draft", @"-n" };
         const key = std.meta.stringToEnum(Key, arg) orelse return error.UnknownOption;
         i += 1;
         if (i == args.len or std.mem.startsWith(u8, args[i], "--")) return error.MissingValue;
         const value = args[i];
-        if (key == .@"--compare") {
-            if (b.compare != null) return error.DuplicateOption;
-            b.compare = value;
+        if (key == .@"--compare" or key == .@"--save") {
+            const path = if (key == .@"--save") &b.save else &b.compare;
+            if (path.* != null) return error.DuplicateOption;
+            path.* = value;
             continue;
         }
         if (key == .@"--model") {
@@ -141,11 +176,18 @@ pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
             .@"--ram" => s.ram = @as(usize, try std.fmt.parseInt(u32, value, 10)) << 20,
             .@"--prompt" => s.prompt = value,
             .@"--seed" => s.seed = try std.fmt.parseInt(u64, value, 10),
+            .@"--draft" => {
+                s.draft = try std.fmt.parseInt(usize, value, 10);
+                if (s.draft == 0) return error.BadBlockSize;
+            },
             .@"--lookup" => s.lookup = try std.fmt.parseInt(usize, value, 10),
             .@"-n" => s.count = try L.tokenCount(value),
             else => unreachable,
         }
     }
+    if (greedy and s.seed != null) return error.ConflictingSamplingOptions;
+    if (!greedy and s.seed == null) s.seed = 42;
+    if (b.save != null and (b.json or b.compare != null)) return error.ConflictingReportOptions;
     if (b.compare != null and (configured or b.json)) return error.CompareReplaysSettings;
     if (b.compare == null and model and s.mode == .micro) return error.ModelOption;
     if (n != 0) s.cases = cases[0..n];
@@ -192,6 +234,12 @@ const Phase = struct {
 
 const Session = struct {
     lookup: ?usize,
+    draft: usize = 0,
+    draft_ns: u64 = 0,
+    draft_head_ns: u64 = 0,
+    target_head_ns: u64 = 0,
+    record_ns: u64 = 0,
+    verify_ns: u64 = 0,
     prompt_tokens: usize = 0,
     prompt: Phase = .{},
     decode: Phase = .{},
@@ -259,7 +307,7 @@ pub const Trace = struct {
             for (scores) |v| if (!std.math.isFinite(v)) return error.NonFiniteOutput;
             const bytes = std.mem.sliceAsBytes(scores);
             s.logits_hash = std.hash.Wyhash.hash(0, bytes);
-            if (s.lookup == 0) {
+            if (s.lookup == 0 and s.draft == 0) {
                 @memcpy(t.logits.?, scores);
             } else if (!std.mem.eql(u8, bytes, std.mem.sliceAsBytes(t.logits.?))) return error.LogitsChanged;
         }
@@ -280,6 +328,7 @@ const Report = struct {
     cores: []const u16 = &tune.cores,
     reader: u16 = tune.reader,
     verify_us: [2][2]u32 = tune.verify_us,
+    verify: Schedule.Verify = @splat(.{}),
     plan: ?u64 = tune.plan_id,
     prefetch: usize = tune.prefetch,
     cutoff: usize = tune.cutoff,
@@ -294,13 +343,31 @@ const Report = struct {
     kernels: []const Micro.Result = &.{},
     sessions: []const Session = &.{},
 
-    fn load(a: std.mem.Allocator, io: Io, path: Str, machine: u64) !Report {
-        const data = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
-        return parseReport(a, data, machine);
+    fn write(r: *const Report, out: *Io.Writer) !void {
+        try std.json.Stringify.value(r.*, .{ .emit_nonportable_numbers_as_strings = true }, out);
+        try out.writeByte('\n');
+        try out.flush();
     }
 
-    fn parseReport(a: std.mem.Allocator, data: Str, machine: u64) !Report {
-        const r = try std.json.parseFromSliceLeaky(Report, a, data, .{});
+    fn load(a: std.mem.Allocator, io: Io, path: Str, machine: u64) !Report {
+        const data = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
+        return parseReport(a, data, machine, path);
+    }
+
+    fn parseReport(a: std.mem.Allocator, data: Str, machine: u64, path: ?Str) !Report {
+        const json = std.mem.cutPrefix(u8, data, "\xef\xbb\xbf") orelse data;
+        var scanner = std.json.Scanner.initCompleteInput(a, json);
+        defer scanner.deinit();
+        var pos: std.json.Diagnostics = .{};
+        scanner.enableDiagnostics(&pos);
+        const r = std.json.parseFromTokenSourceLeaky(Report, a, &scanner, .{}) catch |err| {
+            if (path) |name| if (err != error.OutOfMemory) {
+                std.log.err("cannot read '{s}' at line {d}, column {d}. Use --save FILE to create a single benchmark report.", .{
+                    name, pos.getLine(), pos.getColumn(),
+                });
+            };
+            return err;
+        };
         if (r.version != 1 or machine != r.host_id or !std.mem.eql(u8, r.cpu, builtin.cpu.model.name))
             return error.IncompatibleReport;
         try r.settings.validate();
@@ -310,8 +377,8 @@ const Report = struct {
             for (k.ns) |ns| if (ns == 0) return error.InvalidReport;
         }
         for (r.sessions, 0..) |s, i| {
-            const lookup = if (r.settings.mode == .check) @as(?usize, if (i % 2 == 0) 0 else 2) else r.settings.lookup;
-            if (s.lookup != lookup or s.ids.len == 0 or s.ids.len > r.settings.count or
+            const expected = r.settings.session(i);
+            if (s.lookup != expected.lookup or s.draft != expected.draft or s.ids.len == 0 or s.ids.len > r.settings.count or
                 s.prompt.ns == 0 or s.decode.ns == 0) return error.InvalidReport;
         }
         return r;
@@ -402,12 +469,16 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
         const profile = comptime Schedule.Profile.from(@field(tune, name));
         try profile.print(w);
     }
+    for (Schedule.widths, r.verify) |n, job| {
+        if (job.workers != 0) try w.print(Tuner.verify_row, .{ n, @tagName(job.mode), job.isa(false), job.workers, job.rows, job.dot.bytes() });
+    }
     if (base) |old| {
         if (r.executable != null and r.executable == old.executable)
             try w.writeAll("Same binary. Deltas measure run-to-run variation.\n");
         if (r.plan != old.plan)
             try w.print("Plan changed from {x}. Results include tuning changes.\n", .{old.plan orelse 0});
     }
+    if (r.settings.seed == null) try w.writeAll("\nGreedy decoding\n");
     if (!std.mem.eql(u8, r.pack, &L.pack_magic)) try w.print("Pack layout differs from the {s} build.\n", .{&L.pack_magic});
     try w.flush();
 }
@@ -476,9 +547,14 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
 fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
     const draws = s.ids.len - 1;
     const rate = number(draws) * 1e9 / number(s.decode.ns);
-    const lookup = if (s.lookup == null) "auto" else if (s.lookup == 0) "off" else "pair";
-    try w.print("\nlookup {s:<4}   {d} prompt tokens   batch {d} -> {d}   budget {d} MiB\n", .{
-        lookup, s.prompt_tokens, s.batch, s.final_batch, s.budget >> 20,
+    if (s.draft != 0) {
+        try w.print("\ndraft {d:<2}{s}", .{ s.draft, if (s.lookup == 2) " + lookup" else "" });
+    } else {
+        const lookup = if (s.lookup == null) "auto" else if (s.lookup == 0) "off" else "pair";
+        try w.print("\nlookup {s:<4}", .{lookup});
+    }
+    try w.print("   {d} prompt tokens   batch {d} -> {d}   budget {d} MiB\n", .{
+        s.prompt_tokens, s.batch, s.final_batch, s.budget >> 20,
     });
     try w.print("First draw {d:.1} ms   {d:.2} prompt tok/s   ", .{ number(s.prompt.ns) / 1e6, number(s.prompt_tokens) * 1e9 / number(s.prompt.ns) });
     if (draws == 0) {
@@ -486,6 +562,17 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
     } else {
         try w.print("Decode {d:.2} tok/s   {d} draws   {d}/{d} accepted{s}\n", .{
             rate, draws, s.accepted, s.proposed, if (s.stopped) "   stopped" else "",
+        });
+    }
+    if (s.draft != 0 and s.decode.passes != 0) {
+        const passes = number(s.decode.passes);
+        const unit = 1e6 * passes;
+        try w.print("Per pass   {d:.2} draws   {d:.2} ms total   {d:.2} draft   {d:.2} record   {d:.2} target\n", .{
+            number(draws) / passes,     number(s.decode.ns) / unit, number(s.draft_ns) / unit,
+            number(s.record_ns) / unit, number(s.verify_ns) / unit,
+        });
+        try w.print("Head per pass   {d:.2} ms draft   {d:.2} ms target\n", .{
+            number(s.draft_head_ns) / unit, number(s.target_head_ns) / unit,
         });
     }
     try w.writeAll("phase   passes         ms  mapped MiB start/low/end   read MiB   wait ms    KV MiB    faults\n");
@@ -504,6 +591,7 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
         if (draws > 0) {
             try w.writeAll("   decode ");
             try delta(w, number(prev.decode.ns), number(s.decode.ns));
+            if (s.draft != 0) try w.print("   {d} -> {d} passes", .{ prev.decode.passes, s.decode.passes });
         }
         if (s.prompt.storage() or prev.prompt.storage() or s.decode.storage() or prev.decode.storage()) {
             try w.writeAll("   includes I/O or paging");
@@ -546,6 +634,8 @@ fn chat(a: std.mem.Allocator, io: Io, r: *Report, model: Str, base: ?Report, w: 
     if (w) |out| try header(out, r.*, base);
     const s = r.settings;
     const check = s.mode == .check;
+    var assistant: ?Draft = if (s.draft != 0) try @import("hub.zig").assistant(a, io, model, null) else null;
+    defer if (assistant) |*d| d.map.destroy(io);
     const reference = if (check) try a.alloc(f32, L.vocab) else null;
     const results = try a.alloc(Session, s.sessions());
     const machine = host.Host.probe(io);
@@ -553,16 +643,18 @@ fn chat(a: std.mem.Allocator, io: Io, r: *Report, model: Str, base: ?Report, w: 
         defer _ = machine.unpin();
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        const lookup = if (check) @as(?usize, if (i % 2 == 0) 0 else 2) else s.lookup;
-        row.* = .{ .lookup = lookup };
+        row.* = s.session(i);
+        const draft = if (row.draft == 0) null else &assistant.?;
         var trace = Trace{ .result = row, .ids = try a.alloc(u32, s.count), .check = check, .logits = reference };
         try generate(arena.allocator(), io, file, head, .{
             .text = s.prompt,
             .ram = s.ram,
             .seed = s.seed,
+            .greedy = s.seed == null,
             .count = s.count,
-            .lookup = lookup,
-        }, null, &trace);
+            .lookup = row.lookup,
+            .width = @max(1, row.draft),
+        }, draft, &trace);
         if (i != 0) try row.verify(results[0]);
         const prev = if (base) |old| old.sessions[i] else null;
         if (prev) |p| try row.verify(p);
@@ -571,12 +663,20 @@ fn chat(a: std.mem.Allocator, io: Io, r: *Report, model: Str, base: ?Report, w: 
     if (w) |out| {
         if (check) {
             try out.writeAll("First logits, IDs and text match.\n");
-            if (results[1].proposed == 0) try out.writeAll("Stopped before a pair could be tried.\n");
+            if (results[1].proposed == 0) try out.writeAll("Stopped before speculation could be tried.\n");
         } else if (s.runs > 1) {
             try out.print("\nSustained decode across {d} sessions   {d:.2} tok/s\n", .{ s.runs, pooled(results) });
         }
     }
     r.sessions = results;
+}
+
+fn newReport(dir: Io.Dir, io: Io, path: Str) !Io.File.Atomic {
+    // Fail before a long run. Atomic.link also checks at publication.
+    if (dir.access(io, path, .{ .follow_symlinks = false })) {
+        return error.PathAlreadyExists;
+    } else |err| if (err != error.FileNotFound) return err;
+    return dir.createFileAtomic(io, path, .{});
 }
 
 pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !void {
@@ -585,21 +685,25 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !
     const base = if (b.compare) |path| try Report.load(a, io, path, machine) else null;
     const settings = if (base) |old| old.settings else b.settings;
     if (b.settings.mode == .check and settings.mode != .check) return error.ExpectedCheckReport;
-    var report = Report{ .version = 1, .host_id = machine, .settings = settings };
-    if (b.json or base != null) report.executable = executableId(io);
+    var report = Report{ .version = 1, .host_id = machine, .settings = settings, .verify = comptime Schedule.verification(tune) };
+    var file = if (b.save) |path| try newReport(.cwd(), io, path) else null;
+    defer if (file) |*f| f.deinit(io);
+    if (b.json or file != null or base != null) report.executable = executableId(io);
     var buf: [4096]u8 = undefined;
-    var stdout = Io.File.stdout().writer(io, &buf);
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
     const w = if (b.json) null else &stdout.interface;
     if (settings.mode == .micro) {
         if (base) |old| if (!std.mem.eql(u8, old.pack, report.pack)) return error.DifferentPack;
         if (w) |out| try header(out, report, base);
         try kernels(a, io, &report, base, w);
     } else try chat(a, io, &report, b.model, base, w, generate);
-    if (b.json) {
-        try std.json.Stringify.value(report, .{ .emit_nonportable_numbers_as_strings = true }, &stdout.interface);
-        try stdout.interface.writeByte('\n');
-    }
+    if (b.json) return report.write(&stdout.interface);
     try stdout.interface.flush();
+    if (file) |*f| {
+        var out = f.file.writer(io, &buf);
+        try report.write(&out.interface);
+        try f.link(io);
+    }
 }
 
 test "bench is offline by default and separates chat from kernel options" {
@@ -615,6 +719,11 @@ test "bench is offline by default and separates chat from kernel options" {
     const c = try parse(a, &.{ "chat", "--ram", "0", "-n", "32K", "--lookup", "0" });
     try std.testing.expect(c.settings.seed == 42 and c.settings.count == 32768);
     try std.testing.expect(c.settings.ram == 0 and c.settings.lookup == 0);
+    try std.testing.expect((try parse(a, &.{ "chat", "--greedy" })).settings.seed == null);
+    try std.testing.expect((try parse(a, &.{ "check", "--greedy" })).settings.seed == null);
+    try std.testing.expectError(error.ConflictingSamplingOptions, parse(a, &.{ "chat", "--seed", "42", "--greedy" }));
+    try std.testing.expectError(error.ConflictingSamplingOptions, parse(a, &.{ "check", "--greedy", "--seed", "7" }));
+    try std.testing.expectError(error.ModelOption, parse(a, &.{"--greedy"}));
     try std.testing.expectError(error.InvalidCase, parse(a, &.{"pp512"}));
     try std.testing.expectError(error.InvalidCase, parse(a, &.{ "chat", "gate" }));
     try std.testing.expectError(error.InvalidLookup, parse(a, &.{ "chat", "--lookup", "1" }));
@@ -624,8 +733,19 @@ test "bench is offline by default and separates chat from kernel options" {
     try std.testing.expectError(error.MissingValue, parse(a, &.{"--compare"}));
     try std.testing.expectError(error.CompareReplaysSettings, parse(a, &.{ "read", "--compare", "x" }));
     try std.testing.expectError(error.CheckNeedsThreeTokens, parse(a, &.{ "check", "-n", "2" }));
+    const draft = try parse(a, &.{ "check", "--draft", "8", "--lookup", "2" });
+    try std.testing.expect(draft.settings.session(0).lookup == 0 and draft.settings.session(0).draft == 0);
+    try std.testing.expect(draft.settings.session(1).lookup == 2 and draft.settings.session(1).draft == 8);
+    try std.testing.expectError(error.BadBlockSize, parse(a, &.{ "chat", "--draft", "17" }));
+    try std.testing.expectError(error.BadBlockSize, parse(a, &.{ "check", "--draft", "0" }));
+    try std.testing.expectError(error.ModelOption, parse(a, &.{ "--draft", "8" }));
     const check = try parse(a, &.{ "check", "--runs", "2", "--json" });
     try std.testing.expect(check.json and check.settings.sessions() == 4);
+    var legacy = draft.settings;
+    legacy.shortlist = 0;
+    try legacy.validate();
+    legacy.shortlist = 32768;
+    try std.testing.expectError(error.IncompatibleReport, legacy.validate());
     const replay = try parse(a, &.{ "check", "--compare", "saved.json" });
     try std.testing.expectEqualStrings("saved.json", replay.compare.?);
     try std.testing.expectError(error.CompareReplaysSettings, parse(a, &.{ "check", "-n", "4", "--compare", "x" }));
@@ -680,10 +800,42 @@ test "bench reports round trip and reject changed hosts and empty samples" {
         .hash = std.math.maxInt(u64),
     }} };
     const data = try std.json.Stringify.valueAlloc(a, r, .{ .emit_nonportable_numbers_as_strings = true });
-    const round = try Report.parseReport(a, data, r.host_id);
+    const round = try Report.parseReport(a, data, r.host_id, null);
     try std.testing.expectEqualDeep(r, round);
-    try std.testing.expectError(error.IncompatibleReport, Report.parseReport(a, data, 0));
+    try std.testing.expectError(error.IncompatibleReport, Report.parseReport(a, data, 0, null));
     ns[0] = 0;
     const invalid = try std.json.Stringify.valueAlloc(a, r, .{});
-    try std.testing.expectError(error.InvalidReport, Report.parseReport(a, invalid, r.host_id));
+    try std.testing.expectError(error.InvalidReport, Report.parseReport(a, invalid, r.host_id, null));
+}
+
+test "save a draft baseline across buffer boundaries without overwriting a report" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try parse(a, &.{ "chat", "--greedy", "--draft", "4", "-n", "128", "--save", "full.json" });
+    const path = b.save.?;
+    const ids: [128]u32 = @splat(19627);
+    var session = b.settings.session(0);
+    session.ids = &ids;
+    session.prompt.ns = 1;
+    session.decode.ns = 2;
+    const r = Report{ .version = 1, .host_id = 42, .settings = b.settings, .sessions = &.{session} };
+    var f = try newReport(dir.dir, io, path);
+    defer f.deinit(io);
+    var buf: [128]u8 = undefined;
+    var out = f.file.writer(io, &buf);
+    try r.write(&out.interface);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io, path, .{}));
+    try f.link(io);
+    try std.testing.expectError(error.PathAlreadyExists, newReport(dir.dir, io, path));
+    const data = try dir.dir.readFileAlloc(io, path, a, .limited(64 << 10));
+    try std.testing.expectEqualDeep(r, try Report.parseReport(a, data, 42, null));
+    try std.testing.expectError(error.SyntaxError, Report.parseReport(a, "apple_m3 MUSE15Q2", 42, null));
+    try std.testing.expectError(error.SyntaxError, Report.parseReport(a, try std.mem.concat(a, u8, &.{ data, data }), 42, null));
+    try std.testing.expectError(error.UnexpectedEndOfInput, Report.parseReport(a, data[0 .. data.len / 2], 42, null));
+    try std.testing.expectError(error.ConflictingReportOptions, parse(a, &.{ "--save", "a", "--json" }));
+    try std.testing.expectError(error.ConflictingReportOptions, parse(a, &.{ "--compare", "a", "--save", "b" }));
 }

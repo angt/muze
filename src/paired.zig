@@ -42,6 +42,10 @@ pub const Check = enum {
     prompt_ffn,
     prompt_down,
     prompt_mix,
+    verify4,
+    verify8,
+    verify12,
+    verify16,
     short_pair,
     long_pair,
 };

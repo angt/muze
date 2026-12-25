@@ -67,6 +67,27 @@ pub fn pack(src: *const Code) Code {
     return dst;
 }
 
+// The offline benchmark and build-time search use the same signed Q4 groups.
+pub fn synthetic(random: std.Random, data: []align(2) u8, k: usize, rows: ?usize) void {
+    const param: Param = .{ .scale = 0.00390625, .offset = -7.5 };
+    if (rows == null) {
+        for (std.mem.bytesAsSlice(Stripe, data)) |*g| {
+            random.bytes(std.mem.asBytes(&g.codes));
+            g.scale = @splat(param.scale);
+            g.offset = @splat(param.offset);
+        }
+    } else {
+        const codes = rows.? * (k / 256) * 128;
+        const step = codes / 128 * 132;
+        var off: usize = 0;
+        while (off < data.len) : (off += step) {
+            const tile = data[off..][0..step];
+            random.bytes(tile[0..codes]);
+            @memset(std.mem.bytesAsSlice(Param, @as([]align(2) u8, @alignCast(tile[codes..]))), param);
+        }
+    }
+}
+
 pub fn unpack(dst: *[256]f32, codes: *const Code, p: Param) void {
     for (codes, 0..) |v, j| {
         dst[j] = (@as(f32, @floatFromInt(v & 15)) + p.offset) * p.scale;
@@ -120,6 +141,7 @@ pub const Dot = enum(u8) {
 
     pub fn supports(d: Dot, mode: Mode) bool {
         if (!d.available() or !mode.supports(d.bytes())) return false;
+        if (mode == .half8) return d == .vnni256;
         if (mode == .masked) return d == .vnni256 or d == .vnni512;
         if (mode == .mm4 or mode.mm8Tokens() != 0) return d == native(16);
         return true;
@@ -181,6 +203,7 @@ pub const Mode = enum(u8) {
     mm8_16,
     mm8_32,
     mm8_128,
+    half8,
     _,
 
     // Tokens sharing an unpacked weight tile. Keep the original mm8 name
@@ -207,6 +230,7 @@ pub const Mode = enum(u8) {
         return switch (mode) {
             .planar, .stripe2, .stripe4, .ahead => true,
             .half4 => n < 64,
+            .half8 => n == 32 and vnni256,
             .stripe8 => n == 64,
             .mm4 => i8mm and n == 16,
             .masked => (n == 32 and vnni256) or (n == 64 and wide),
@@ -233,19 +257,19 @@ pub const Stripe = extern struct {
         p.* = .{ .scale = s.scale[lane], .offset = s.offset[lane] };
     }
 
-    // Four prompt tokens x eight rows. Zip adjacent Q2 words into the
+    // For 4 or 8 tokens, feed SMMLA directly. Zip Q2 words into the
     // two contiguous 8-byte rows that SMMLA expects. Keep the pack shared
     // with SDOT decode and put lanes back in row order before correction.
-    fn mm4(groups: []const Stripe, x: []const Input, out: []f32, stride: usize) void {
+    fn smallMM(comptime batch: usize, groups: []const Stripe, x: []const Input, out: []f32, stride: usize) void {
         const I = @Vector(4, i32);
         const V = @Vector(4, f32);
         const W = @Vector(4, u32);
         const B = @Vector(16, u8);
         for (0..2) |part| {
             const start = part * 8;
-            var sums: [4][2]V = @splat(@splat(@splat(0)));
+            var sums: [batch][2]V = @splat(@splat(@splat(0)));
             for (groups, 0..) |*group, g| {
-                var acc: [2][4]I = @splat(@splat(@splat(0)));
+                var acc: [batch / 2][4]I = @splat(@splat(@splat(0)));
                 for (0..16) |i| {
                     inline for (0..2) |z| {
                         const off = start * 4 + z * 16;
@@ -253,7 +277,7 @@ pub const Stripe = extern struct {
                         const b: W = @bitCast(@as(B, group.codes[2 * i + 1][off..][0..16].*));
                         inline for (0..2) |j| {
                             const w: B = @bitCast(@shuffle(u32, a, b, if (j == 0) [_]i32{ 0, -1, 1, -2 } else [_]i32{ 2, -3, 3, -4 }));
-                            inline for (0..2) |p| {
+                            inline for (0..batch / 2) |p| {
                                 const dotp = &acc[p][2 * z + j];
                                 inline for (0..2) |high| {
                                     const k = g * 256 + high * 128 + i * 8;
@@ -268,7 +292,7 @@ pub const Stripe = extern struct {
                 inline for (0..2) |z| {
                     const scale: V = @floatCast(@as(@Vector(4, f16), group.scale[start + z * 4 ..][0..4].*));
                     const offset: V = @floatCast(@as(@Vector(4, f16), group.offset[start + z * 4 ..][0..4].*));
-                    inline for (0..4) |b| {
+                    inline for (0..batch) |b| {
                         const pair = &acc[b / 2];
                         const s = @shuffle(i32, pair[2 * z], pair[2 * z + 1], if (b % 2 == 0) [_]i32{ 0, 1, -1, -2 } else [_]i32{ 2, 3, -3, -4 });
                         const corrected = @mulAdd(V, offset, @splat(x[b].sums[g]), @floatFromInt(s));
@@ -276,7 +300,7 @@ pub const Stripe = extern struct {
                     }
                 }
             }
-            inline for (0..4) |b| {
+            inline for (0..batch) |b| {
                 inline for (0..2) |z| out[b * stride + start + z * 4 ..][0..4].* = sums[b][z] * @as(V, @splat(x[b].scale));
             }
         }
@@ -353,7 +377,7 @@ pub const Stripe = extern struct {
         std.debug.assert(halves <= 128 / 8);
         var sums: [tiles.len][8]f32 = undefined;
         var b: usize = 0;
-        while (b + 8 <= inputs.len) {
+        while (b + 16 <= inputs.len) {
             const batch = tiles[0..@min(tiles.len, (inputs.len - b) / 8)];
             @memset(partial[0 .. batch.len * halves], @splat(@splat(@splat(0))));
             for (0..count) |g| {
@@ -398,8 +422,9 @@ pub const Stripe = extern struct {
 
     pub fn mul(groups: []const Stripe, comptime path: Dot, comptime batch: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, out: []f32, stride: usize) void {
         @setEvalBranchQuota(8192);
-        if (mode == .mm4 and batch == 4) return mm4(groups, x, out, stride);
-        const rows = if (mode == .half4 and batch == 4) 8 else 16;
+        if ((mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
+            return smallMM(batch, groups, x, out, stride);
+        const rows = if ((mode == .half4 or mode == .half8) and batch >= 4) 8 else 16;
         inline for (0..16 / rows) |part| panel(groups, path, batch, rows, part * rows, mode, ahead, x, out, stride);
     }
 

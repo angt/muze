@@ -108,11 +108,34 @@ pub fn update(start: std.process.Init, path: Str, old: ?L.Header) !void {
     try tmp.replace(io);
 }
 
-// Xet can restore the assistant directly with parallel positional writes.
-// A readable temporary file lets it verify chunks crossing range boundaries.
-pub fn assistant(start: std.process.Init, path: Str) !Io.File {
+// Existing raw checkpoints can be converted offline. Fresh downloads
+// only keep the packed file once all ranges and the header are verified.
+pub fn assistant(a: std.mem.Allocator, io: Io, model: Str, start: ?std.process.Init) !@import("draft.zig") {
+    const Draft = @import("draft.zig");
     const dir = Io.Dir.cwd();
-    if (dir.openFile(start.io, path, .{})) |f| return f else |err| if (err != error.FileNotFound) return err;
+    const raw = try std.fmt.allocPrint(a, "{s}.assistant", .{model});
+    const path = try std.fmt.allocPrint(a, "{s}.q2", .{raw});
+    const file = dir.openFile(io, path, .{}) catch |err| blk: {
+        if (err != error.FileNotFound) return err;
+        if (dir.openFile(io, raw, .{})) |src| {
+            defer src.close(io);
+            try Draft.pack(io, src, path);
+        } else |open_err| {
+            if (open_err != error.FileNotFound) return open_err;
+            const init = start orelse {
+                std.log.err("missing '{s}', run muze --model '{s}' --draft 8 -n 1 'Hi' first", .{ path, model });
+                return open_err;
+            };
+            try fetchAssistant(init, path);
+        }
+        break :blk try dir.openFile(io, path, .{});
+    };
+    defer file.close(io);
+    return Draft.init(a, io, file);
+}
+
+fn fetchAssistant(start: std.process.Init, path: Str) !void {
+    const dir = Io.Dir.cwd();
     var h = try open(start);
     defer h.deinit();
     const io = h.http.io;
@@ -124,14 +147,12 @@ pub fn assistant(start: std.process.Init, path: Str) !Io.File {
     io.random(std.mem.asBytes(&random));
     const tmp = try std.fmt.allocPrint(a, "{s}.{x}", .{ path, random });
     const file = try dir.createFile(io, tmp, .{ .exclusive = true, .read = true });
-    errdefer {
+    defer {
         file.close(io);
         dir.deleteFile(io, tmp) catch {};
     }
     var w = file.writer(io, try a.alloc(u8, 256 << 10));
     if (try h.download(url, id, &w.interface) != @import("draft.zig").size) return error.WrongAssistant;
     try w.interface.flush();
-    try file.sync(io);
-    try dir.rename(tmp, dir, path, io);
-    return file;
+    try @import("draft.zig").pack(io, file, path);
 }

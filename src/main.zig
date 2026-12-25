@@ -171,13 +171,7 @@ pub fn main(init: std.process.Init) !void {
     if (old == null or o.update) try hub.update(init, o.file, old);
     if (o.repack) try @import("pack.zig").repack(io, o.file);
     if (o.repack and !o.update and o.text == null) return;
-    var draft: ?Draft = null;
-    if (o.width > 1) {
-        const path = try std.fmt.allocPrint(a, "{s}.assistant", .{o.file});
-        const df = try hub.assistant(init, path);
-        defer df.close(io);
-        draft = try Draft.init(a, io, df);
-    }
+    var draft: ?Draft = if (o.width > 1) try hub.assistant(a, io, o.file, init) else null;
     defer if (draft) |*d| d.map.destroy(io);
     if (o.text == null) return;
     const file = try Io.Dir.cwd().openFile(io, o.file, .{});
@@ -196,8 +190,8 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
     const chat = !o.raw;
     const ids = try t.prompt(a, o.text.?, chat);
     if (ids.len + o.count - 1 > L.limit) return error.ContextExceeded;
-    const extra: usize = if (draft != null) Draft.size + (80 << 20) else 0;
     const capacity = ids.len + o.count - 1;
+    const extra = if (draft) |d| try d.reset(a, capacity) else 0;
     const ram = o.ram orelse blk: {
         const plan = host.memory(io);
         const budget = Engine.autoBudget(plan, capacity, extra);
@@ -253,6 +247,8 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         try out.writeStreamingAll(io, std.mem.sliceAsBytes(scores));
     }
     var block: [16]u32 = undefined;
+    var pieces: [block.len]Str = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &.{});
     var n: usize = 0;
     var proposed: usize = 0;
     var accepted: usize = 0;
@@ -266,15 +262,21 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
     outer: while (true) {
         var carry: ?u32 = null;
         for (0..available) |i| {
-            const selected = e.sampler.pick(n, e.row(i));
+            const selected = try e.draw(available, i, n);
             const id = selected.id;
             const matched = i + 1 < available and id == block[i + 1];
             accepted += @intFromBool(matched);
             if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
             const stop = id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom);
-            if (trace) |b| b.draw(&e, id, if (stop) null else t.pieces[id]);
+            if (trace) |b| {
+                b.draw(&e, id, if (stop) null else t.pieces[id]);
+            } else {
+                // Emit the committed prefix in one write before the next model pass.
+                if (!stop) pieces[i] = t.pieces[id];
+                if (stop or !matched or n + 1 == o.count)
+                    try stdout.interface.writeVecAll(pieces[0..if (stop) i else i + 1]);
+            }
             if (stop) break :outer;
-            if (trace == null) try Io.File.stdout().writeStreamingAll(io, t.pieces[id]);
             n += 1;
             if (n == o.count) break :outer;
             if (predictor) |p| p.push(id);
@@ -283,10 +285,14 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
                 // Row one followed a rejected token. Its draw is only a
                 // proposal for the same position in the next target pass.
                 if (predictor != null and i + 1 < available and n + 1 < o.count)
-                    carry = e.sampler.pick(n, e.row(i + 1)).id;
+                    carry = (try e.draw(available, i + 1, n)).id;
                 if (e.pos > ids.len) {
                     e.pos -= available - (i + 1);
-                    if (draft) |d| d.record(&e, i + 1);
+                    if (draft) |d| {
+                        const start = if (trace != null) Io.Timestamp.now(io, .awake) else undefined;
+                        d.record(&e, i + 1);
+                        if (trace) |b| b.result.record_ns += @intCast(start.untilNow(io, .awake).toNanoseconds());
+                    }
                 }
                 block[0] = id;
                 break;
@@ -302,12 +308,17 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
             1;
         if (available == 1 and left > 1 and draft != null) {
             available = @min(o.width, left);
+            const start = if (trace != null) Io.Timestamp.now(io, .awake) else undefined;
+            if (trace) |b| e.head_ns = &b.result.draft_head_ns;
             try draft.?.propose(&e, block[0..available], n);
+            if (trace) |b| b.result.draft_ns += @intCast(start.untilNow(io, .awake).toNanoseconds());
         }
         proposed += available - 1;
         passes += 1;
-        const start = if (auto) Io.Timestamp.now(io, .awake) else undefined;
+        const start = if (auto or trace != null) Io.Timestamp.now(io, .awake) else undefined;
+        if (trace) |b| e.head_ns = &b.result.target_head_ns;
         try e.forward(block[0..available], .{ .rank = available });
+        if (trace) |b| b.result.verify_ns += @intCast(start.untilNow(io, .awake).toNanoseconds());
         if (auto) timing.record(e.weights.mapped, available, start.untilNow(io, .awake).toMicroseconds());
     }
     if (trace) |b| return b.finish(&e, dump, passes, accepted, proposed);

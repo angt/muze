@@ -27,10 +27,17 @@ pub const Case = enum {
     layer,
     pair,
     prefill,
+    topk,
+    sample,
     local_pair,
     global_pair,
     local_prompt,
     global_prompt,
+    verify4,
+    verify8,
+    verify12,
+    verify16,
+    draft_head,
 };
 
 pool: *Pool,
@@ -93,6 +100,35 @@ const Read = struct {
 
     fn digest(t: Read) !u64 {
         return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(t.job.out));
+    }
+};
+
+const TopK = struct {
+    scores: [][64]f32,
+    top: Sampler.Top = undefined,
+
+    fn run(t: *TopK) !void {
+        t.top = .{ .limit = Sampler.k };
+        for (t.scores, 0..) |*row, i| t.top.feed(i * row.len, row);
+        try t.top.sort();
+    }
+
+    fn digest(t: *const TopK) !u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&t.top.items));
+    }
+};
+
+const Sample = struct {
+    lists: [128][Sampler.k]Sampler.Entry = undefined,
+    ids: [128]u32 = undefined,
+
+    fn run(t: *Sample) !void {
+        const sampler = Sampler{ .seed = 42 };
+        for (&t.lists, &t.ids, 0..) |*list, *id, pos| id.* = sampler.pick(pos, list).id;
+    }
+
+    fn digest(t: *const Sample) !u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&t.ids));
     }
 };
 
@@ -170,28 +206,12 @@ fn attention(comptime T: type, count: usize, n: usize, m: *Micro, name: Case, ti
 }
 
 // Synthesize finite, signed weights in the actual file layout.
-fn matrix(m: *Micro, comptime id: usize, x: []const q4.Input, out: []f32) !Pool.Job {
+fn matrix(m: *Micro, comptime id: usize, rows: usize, x: []const q4.Input, out: []f32) !Pool.Job {
     const s = L.parts[id];
-    const len = if (s.kind == .head) L.f * L.h / 256 * 132 else s.len;
+    const len = rows * (s.k / 256 * 132);
     const data = try m.a.alignedAlloc(u8, .@"64", len);
     m.bytes += len;
-    const param: q4.Param = .{ .scale = 0.00390625, .offset = -7.5 };
-    if (L.striped) {
-        for (std.mem.bytesAsSlice(q4.Stripe, data)) |*g| {
-            m.random.bytes(std.mem.asBytes(&g.codes));
-            g.scale = @splat(param.scale);
-            g.offset = @splat(param.offset);
-        }
-    } else {
-        const codes = L.tileRows(s.n, L.rows) * (s.k / 256) * 128;
-        const step = codes / 128 * 132;
-        var off: usize = 0;
-        while (off < data.len) : (off += step) {
-            const tile = data[off..][0..step];
-            m.random.bytes(tile[0..codes]);
-            @memset(std.mem.bytesAsSlice(q4.Param, @as([]align(2) u8, @alignCast(tile[codes..]))), param);
-        }
-    }
+    q4.synthetic(m.random, data, s.k, if (L.striped) null else L.tileRows(s.n, L.rows));
     return Engine.projection(s.k, s, data, x, out, L.striped, L.rows);
 }
 
@@ -206,10 +226,12 @@ const Projection = struct {
 
     fn run(t: *Projection) !void {
         if (t.top.len != 0) {
-            for (t.top) |*top| top.* = .{ .limit = Sampler.k };
+            const n = t.inputs.len;
+            for (t.top) |*top| top.* = .{ .limit = if (n == 1) Sampler.k else 16 };
             t.pool.run(t.jobs[0]);
-            for (t.top[1..]) |*top| t.top[0].merge(top);
-            return t.top[0].sort();
+            for (0..n) |b| _ = try Engine.mergeRow(t.top, n, b);
+            if (n == 1) try t.top[0].sort();
+            return;
         }
         if (t.first == 0) t.pool.runMany(t.jobs[0..4]);
         if (t.first <= 4 and t.end > 4) t.pool.run(t.jobs[4]);
@@ -231,8 +253,15 @@ const Projection = struct {
 
     fn digest(t: *const Projection) !u64 {
         if (t.top.len == 0) return digestValues(t.out);
-        for (&t.top[0].items) |e| if (!std.math.isFinite(e.raw)) return error.NonFiniteOutput;
-        return std.hash.Wyhash.hash(0, std.mem.asBytes(&t.top[0].items));
+        var h = std.hash.Wyhash.init(0);
+        for (t.top[0..t.inputs.len]) |*top| {
+            // DFlash consumes the unsorted 16. Canonicalize only for hashing.
+            if (t.inputs.len != 1) try top.sort();
+            const items = top.items[0..top.len];
+            for (items) |e| if (!std.math.isFinite(e.raw)) return error.NonFiniteOutput;
+            h.update(std.mem.sliceAsBytes(items));
+        }
+        return h.final();
     }
 };
 
@@ -242,11 +271,15 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
     var m = Micro{ .a = a, .pool = pool, .random = gen.random() };
     const batch = switch (name) {
         .pair, .local_pair, .global_pair => 2,
-        .local_prompt, .global_prompt => 16,
+        .draft_head => 3, // --draft 4 proposes three tokens
+        .verify4 => 4,
+        .verify8 => 8,
+        .verify12 => 12,
+        .verify16, .local_prompt, .global_prompt => 16,
         .prefill => tune.prefill,
         else => @as(usize, 1),
     };
-    pool.use(tune.phase(batch).workers);
+    pool.use(@import("schedule.zig").teamSize(tune, batch));
     switch (name) {
         .read => {
             m.bytes = 128 << 20;
@@ -255,6 +288,24 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
             const n = data.len / Read.chunk;
             const job = Pool.Job{ .count = n, .kernel = Read.scan, .data = data, .out = try a.alloc(f32, n), .stride = 1 };
             return m.measure(name, 1, times, Read{ .pool = pool, .job = job });
+        },
+        .topk => {
+            var task = TopK{ .scores = try a.alloc([64]f32, L.vocab / 64) };
+            floats(m.random, Engine.flat(task.scores));
+            m.bytes = std.mem.sliceAsBytes(task.scores).len;
+            return m.measure(name, 1, times, &task);
+        },
+        .sample => {
+            var task: Sample = .{};
+            for (&task.lists, 0..) |*list, i| {
+                for (list, 0..) |*e, j| {
+                    e.id = @intCast(i * Sampler.k + j);
+                    e.raw = 80 - m.random.float(f32) * @as(f32, @floatFromInt(i));
+                }
+                std.mem.sortUnstable(Sampler.Entry, list, {}, Sampler.Entry.better);
+            }
+            m.bytes = @sizeOf(@TypeOf(task.lists));
+            return m.measure(name, task.lists.len, times, &task);
         },
         .quant => {
             const src = try a.alloc(Engine.Ffn, 64);
@@ -284,8 +335,8 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
         .out => [2]usize{ 4, 5 },
         .gate, .prefill => [2]usize{ 5, 7 },
         .down => [2]usize{ 7, 8 },
-        .layer, .pair => [2]usize{ 0, 8 },
-        .head => [2]usize{ 0, 0 },
+        .layer, .pair, .verify4, .verify8, .verify12, .verify16 => [2]usize{ 0, 8 },
+        .head, .draft_head => [2]usize{ 0, 0 },
         else => unreachable,
     };
     const base = comptime L.base(0) + 1;
@@ -297,13 +348,13 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
     inline for (0..8) |i| {
         if (first <= i and i < end) {
             const len = n * L.parts[base + i].n;
-            t.jobs[i] = try m.matrix(base + i, x, out[off..][0..len]);
+            t.jobs[i] = try m.matrix(base + i, L.parts[base + i].n, x, out[off..][0..len]);
             off += len;
         }
     }
-    if (name == .head) {
-        t.top = try a.alloc(Sampler.Top, Engine.headWorkers(1));
-        t.jobs[0] = try m.matrix(L.last + 1, x, out);
+    if (end == 0) {
+        t.top = try a.alloc(Sampler.Top, Engine.headWorkers(n) * n);
+        t.jobs[0] = try m.matrix(L.last + 1, if (name == .head) L.f else L.vocab, x, out);
         t.jobs[0].head = .{ .partial = t.top, .first = 0, .dump = null };
     }
     m.bytes *= n / batch;

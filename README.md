@@ -54,5 +54,27 @@ zig build
 Use `muze bench` for offline benchmarks, `muze check` to verify generation
 with a local model and `zig build test` to run the test suite.
 
+## Trying DFlash-2
+
+The optional assistant needs about 3.5 GB of extra disk space during setup.
+Run the first command once to prepare it, then check and time the same prompt.
+
+```sh
+muze --draft 8 -n 1 "Hi"
+muze check --draft 8 -n 32
+muze bench chat --draft 8 -n 32
+```
+
+To time just the projection kernels without any downloads, run
+`muze bench draft_head verify4 verify8 verify12 verify16`.
+
+To compare builds, save a baseline and replay it after rebuilding.
+Choose a new filename for each baseline. Reports include the prompt and token IDs.
+
+```sh
+muze bench chat --draft 4 --greedy -n 128 --prompt "Write quicksort in C." --save full.json
+muze bench --compare full.json
+```
+
 [muse-glimmer]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4
 [zig]: https://ziglang.org/download/#release-0.17.1

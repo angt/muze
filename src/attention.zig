@@ -321,7 +321,7 @@ fn prepare(q: *Query, k: *KV, rope: ?*const Rope) void {
     }
 }
 
-pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []Query, k: []KV, v: []const KV, gate: []const Query) !void {
+pub fn prepareBatch(c: *Cache, layer: usize, rope: []const Rope, q: []Query, k: []KV) void {
     const local = L.local(layer);
     const Batch = struct {
         q: []Query,
@@ -333,6 +333,10 @@ pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []
         }
     };
     Pool.tokens(c.pool, q.len, Batch{ .q = q, .k = k, .rope = if (local) rope else null }, Batch.run);
+}
+
+pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []Query, k: []KV, v: []const KV, gate: []const Query) !void {
+    c.prepareBatch(layer, rope, q, k);
     if (q.len == 2) return c.attend(tune.pair, layer, pos, q, k, v, gate);
     if (q.len < tune.cutoff) return c.attend(tune.decode, layer, pos, q, k, v, gate);
     return c.attend(tune.prompt, layer, pos, q, k, v, gate);
@@ -351,12 +355,13 @@ pub fn useTeam(pool: ?*Pool, comptime phase: tune.Phase, local: bool, len: usize
 fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
     const previous = useTeam(c.pool, phase, L.local(layer), pos + q.len);
     defer if (c.pool) |p| p.use(previous);
-    if (!L.local(layer)) {
-        // Choose once for the whole sweep, including every chunk of a spill.
-        if (pos + q.len > L.window)
-            return c.attendGlobal(phase.long, layer, pos, q, k, v, gate);
-        return c.attendGlobal(phase.global, layer, pos, q, k, v, gate);
-    }
+    if (L.local(layer)) return c.attendLocal(phase.heads, phase.transpose, layer, pos, q, k, v, gate);
+    if (pos + q.len > L.window)
+        return c.attendGlobal(phase.long, layer, pos, q, k, v, gate);
+    return c.attendGlobal(phase.global, layer, pos, q, k, v, gate);
+}
+
+pub fn attendLocal(c: *Cache, comptime heads: usize, comptime transpose: bool, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) void {
     const size = c.local.len / 39;
     const ring = c.local[(layer - layer / 4) * size ..][0..size];
     var start: usize = 0;
@@ -369,11 +374,11 @@ fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []
                 y.* = bf(b);
             }
         }
-        sweep(phase.heads, phase.transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{});
+        sweep(heads, transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{});
     }
 }
 
-fn attendGlobal(c: *Cache, comptime p: tune.Heads, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+pub fn attendGlobal(c: *Cache, comptime p: anytype, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
     const keep = c.global.len / 13;
     if (pos + q.len > keep) return c.spilled(p, layer, pos, q, k, v, gate);
     const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
@@ -383,7 +388,7 @@ fn attendGlobal(c: *Cache, comptime p: tune.Heads, layer: usize, pos: usize, q: 
 
 // Read the prefix once per block. All queries see the old history. Each
 // new entry contributes only to its own query and the queries after it.
-fn spilled(c: *Cache, comptime phase: tune.Heads, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
+fn spilled(c: *Cache, comptime phase: anytype, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
     const keep = c.global.len / 13;
     const memory = c.global[(layer / 4) * keep ..][0..keep];
     const file = c.spill.?;

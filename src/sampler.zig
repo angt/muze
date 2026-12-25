@@ -30,6 +30,7 @@ pub const Top = struct {
         if (std.math.isNan(e.raw)) return;
         if (t.limit == 1 and t.len == 1) {
             const old = t.items[0];
+            if (e.raw <= old.raw and e.id >= old.id) return;
             const x = cap(e.raw);
             const y = cap(old.raw);
             if (x > y or (x == y and e.id < old.id)) t.items[0] = e;
@@ -61,12 +62,18 @@ pub const Top = struct {
 
     pub fn feed(t: *Top, first: usize, scores: []const f32) void {
         std.debug.assert(scores.len % 8 == 0);
+        // Once full, the threshold can only rise. Later ids lose ties.
+        if (t.len < t.limit or first < t.items[0].id) {
+            for (scores, first..) |raw, id| t.insert(.{ .raw = raw, .id = @intCast(id) });
+            return;
+        }
+        const threshold: @Vector(8, f32) = @splat(t.items[0].raw);
         for (0..scores.len / 8) |i| {
             const v: @Vector(8, f32) = scores[i * 8 ..][0..8].*;
-            if (t.len == t.limit and @reduce(.Max, v) <= t.items[0].raw) continue;
-            for (scores[i * 8 ..][0..8], 0..) |raw, j| {
-                if (t.len == t.limit and raw <= t.items[0].raw) continue;
-                t.insert(.{ .raw = raw, .id = @intCast(first + i * 8 + j) });
+            var mask: u8 = @bitCast(v > threshold);
+            while (mask != 0) : (mask &= mask - 1) {
+                const j = i * 8 + @ctz(mask);
+                t.insert(.{ .raw = scores[j], .id = @intCast(first + j) });
             }
         }
     }
@@ -85,9 +92,12 @@ fn nucleus(list: []const Entry, weights: *[k]f64) usize {
     // Temperature 1.0, followed by top-k then top-p. Keep the token
     // crossing the threshold. No normalization is needed for the race.
     const max: f64 = cap(list[0].raw);
-    var total: f64 = 0;
-    for (list, 0..) |e, i| {
+    weights[0] = 1;
+    var total: f64 = 1;
+    for (list[1..], 1..) |e, i| {
         weights[i] = @exp(@as(f64, cap(e.raw)) - max);
+        // Even if all remaining tokens tie the runner-up, the first wins alone.
+        if (i == 1 and weights[i] * @as(f64, @floatFromInt(list.len - 1)) < 1 - top_p) return 1;
         total += weights[i];
     }
     var mass: f64 = 0;
@@ -112,6 +122,8 @@ pub fn pick(s: Sampler, pos: usize, list: []const Entry) Entry {
         const key = @as(u64, pos) << 32 | e.id;
         var random = std.Random.SplitMix64.init(seed ^ key);
         const u = (@as(f64, @floatFromInt(random.next() >> 12)) + 0.5) * 0x1p-52;
+        // -log(u) >= 1-u. Only possible winners need a log and division.
+        if (1 - u > best * weights[i]) continue;
         const time = -@log(u) / weights[i];
         if (time < best) {
             best = time;
@@ -172,4 +184,51 @@ test "greedy keeps earliest softcap tie across workers" {
     b.feed(0, &.{ 0, 2000, 0, 1, 2, 3, 4, 5 });
     a.merge(&b);
     try std.testing.expectEqual(1, a.items[0].id);
+}
+
+test "sparse masks keep ascending ids, skip NaNs and handle earlier tiles" {
+    const nan = std.math.nan(f32);
+    var top: Top = .{ .limit = 3 };
+    top.feed(16, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    top.feed(24, &.{ 1, nan, 0, 1, 0, 0, nan, 1 });
+    top.feed(8, &.{ 0, 1, 0, 0, nan, 0, 0, 0 });
+    try top.sort();
+    try std.testing.expectEqual(9, top.items[0].id);
+    try std.testing.expectEqual(24, top.items[1].id);
+    try std.testing.expectEqual(27, top.items[2].id);
+}
+
+test "pruned race matches every draw of the full race" {
+    var random = std.Random.DefaultPrng.init(77);
+    var items: [k]Entry = undefined;
+    for (0..4096) |pos| {
+        const s: Sampler = .{ .seed = random.random().int(u64) };
+        const list = items[0..if (pos % 2 == 0) k else 16];
+        const span: f32 = @floatFromInt(pos % 128);
+        for (list, 0..) |*e, i| e.* = .{ .raw = span * random.random().float(f32), .id = @intCast(i) };
+        if (pos % 3 == 0) list[0].raw += 200;
+        std.mem.sortUnstable(Entry, list, {}, Entry.better);
+
+        var weights: [k]f64 = undefined;
+        var total: f64 = 0;
+        for (list, 0..) |e, i| {
+            weights[i] = @exp(@as(f64, cap(e.raw)) - cap(list[0].raw));
+            total += weights[i];
+        }
+        var best = std.math.inf(f64);
+        var mass: f64 = 0;
+        var expected = list[0];
+        for (list, 0..) |e, i| {
+            var rng = std.Random.SplitMix64.init(s.seed.? ^ (@as(u64, pos) << 32 | e.id));
+            const u = (@as(f64, @floatFromInt(rng.next() >> 12)) + 0.5) * 0x1p-52;
+            const time = -@log(u) / weights[i];
+            if (time < best) {
+                best = time;
+                expected = e;
+            }
+            mass += weights[i];
+            if (mass >= total * top_p) break;
+        }
+        try std.testing.expectEqual(expected, s.pick(pos, list));
+    }
 }

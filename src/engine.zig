@@ -11,28 +11,20 @@ const host = @import("host.zig");
 const Schedule = @import("schedule.zig");
 const Engine = @This();
 
-pub const State = [L.h]f32;
-pub const Ffn = [L.f]f32;
-const Norms = [4]State;
+const Block = @import("block.zig");
+pub const State = Block.State;
+pub const Ffn = Block.Ffn;
+pub const flat = Block.flat;
 pub const Feature = [5]State;
 
 weights: Weights,
 cache: Cache,
 pool: Pool,
-x: []State,
-temp: []State,
-q: []Cache.Query,
-k: []Cache.KV,
-v: []Cache.KV,
-gate: []Cache.Query,
-swish: []Ffn,
-up: []Ffn,
-rope: []Cache.Rope,
-inputs: []q4.Input,
-norms: *Norms,
+block: Block,
 partial: []Sampler.Top,
 sampler: Sampler = .{ .seed = null },
 dump: ?[]f32 = null,
+head_ns: ?*u64 = null,
 features: []Feature,
 batch: usize,
 pos: usize = 0,
@@ -64,17 +56,7 @@ pub fn init(e: *Engine, a: std.mem.Allocator, io: Io, file: Io.File, head: L.Hea
         .weights = weights,
         .cache = cache,
         .pool = .{ .io = io },
-        .x = try a.alloc(State, n),
-        .temp = try a.alloc(State, n),
-        .q = try a.alloc(Cache.Query, n),
-        .gate = try a.alloc(Cache.Query, n),
-        .k = try a.alloc(Cache.KV, n),
-        .v = try a.alloc(Cache.KV, n),
-        .up = try a.alloc(Ffn, n),
-        .swish = try a.alloc(Ffn, n),
-        .rope = try a.alloc(Cache.Rope, n),
-        .inputs = try a.alloc(q4.Input, n),
-        .norms = try a.create(Norms),
+        .block = try Block.init(a, n),
         .partial = try a.alloc(Sampler.Top, verify * tune.cores.len),
         .features = try a.alloc(Feature, if (draft) n else 0),
         .batch = if (hot) @min(tune.prefill, n) else n,
@@ -92,12 +74,8 @@ pub fn deinit(e: *Engine) void {
     e.cache.deinit();
 }
 
-pub fn flat(x: anytype) []f32 {
-    return std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(x));
-}
-
 fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize, out: []f32) Pool.Job {
-    return projection(k, s, bytes, e.inputs[0..n], out, e.weights.stripes, e.weights.packed_rows);
+    return projection(k, s, bytes, e.block.inputs[0..n], out, e.weights.stripes, e.weights.packed_rows);
 }
 
 fn phaseIndex(n: usize) usize {
@@ -108,6 +86,10 @@ pub fn projection(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []
     const tile = if (stripes) null else L.tileRows(s.n, rows);
     const stage = Schedule.Stage.from(s.kind);
     const n = inputs.len;
+    inline for (Schedule.widths, comptime Schedule.verification(tune)) |width, kernel| {
+        if (kernel.workers != 0 and n == width)
+            return kernel.job(k, stage == .head, kernel.rows, kernel.workers, tile, bytes, inputs, out, s.n);
+    }
     inline for (.{ tune.decode, tune.pair, tune.prompt }, .{ tune.prefetch, if (tune.cutoff == 2) 0 else tune.prefetch, 0 }, 0..) |phase, distance, i| if (phaseIndex(n) == i) {
         const base = comptime Schedule.Kernel.configured(phase, distance);
         const profile = comptime Schedule.Profile.from(phase);
@@ -115,6 +97,11 @@ pub fn projection(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []
             if (comptime (kind == .down and k != L.f) or (kind == .out and k != L.q) or (kind != .down and kind != .out and k != L.h)) continue;
             if (stage == kind) {
                 const kernel = comptime profile.get(kind, base);
+                if (comptime kernel.mode.mm8Tokens() != 0) {
+                    const short = comptime kernel.short();
+                    if (n < q4.min_prefill)
+                        return short.job(k, kind == .head, short.rows, short.workers, tile, bytes, inputs, out, s.n);
+                }
                 return kernel.job(k, kind == .head, kernel.rows, kernel.workers, tile, bytes, inputs, out, s.n);
             }
         }
@@ -124,6 +111,9 @@ pub fn projection(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []
 }
 
 pub fn headWorkers(n: usize) usize {
+    inline for (Schedule.widths, comptime Schedule.verification(tune)) |width, kernel| {
+        if (kernel.workers != 0 and n == width) return kernel.workers;
+    }
     inline for (.{ tune.decode, tune.pair, tune.prompt }, 0..) |p, i| {
         if (phaseIndex(n) == i) return comptime Schedule.Profile.from(p).get(.head, Schedule.Kernel.configured(p, 0)).workers;
     }
@@ -139,7 +129,7 @@ fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void 
         const first = off / (k / 256 * 132);
         var task = e.job(k, s, bytes, n, out[first..]);
         task.softcap = s.kind == .head;
-        if (s.kind == .up) task.gate = flat(e.swish)[first..];
+        if (s.kind == .up) task.gate = flat(e.block.swish)[first..];
         e.pool.run(task);
         e.weights.release(id);
         off += bytes.len;
@@ -169,48 +159,28 @@ fn readNorms(e: *Engine, id: usize) !void {
     defer e.weights.release(id);
     const values = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(bytes)));
     const delta: f32 = if (id == L.last) 0 else 1;
-    for (flat(e.norms[0..4])[0..values.len], values) |*w, v| w.* = Cache.fromBf(v) + delta;
+    for (flat(e.block.norms[0..4])[0..values.len], values) |*w, v| w.* = Cache.fromBf(v) + delta;
 }
 
-fn pre(e: *Engine, b: usize, idx: usize) void {
-    const V = @Vector(16, f32);
-    const r: V = @splat(Cache.factor(&e.x[b], 1e-5, 1));
-    var peak: V = @splat(0);
-    for (0..L.h / 16) |i| {
-        const j = i * 16;
-        const x: V = e.x[b][j..][0..16].*;
-        const w: V = e.norms[idx][j..][0..16].*;
-        const v = x * r * w;
-        e.temp[b][j..][0..16].* = v;
-        peak = @max(peak, @abs(v));
+pub fn use(e: *Engine, n: usize) void {
+    e.pool.use(Schedule.teamSize(tune, n));
+}
+
+pub fn project(e: *Engine, comptime stage: Schedule.Stage, l: usize, n: usize) !void {
+    const id = L.base(l);
+    const b = &e.block;
+    switch (stage) {
+        .qkv => try e.projections(id + 1, n, &.{ flat(b.q), flat(b.k), flat(b.v), flat(b.gate) }),
+        .out => try e.matrix(L.q, id + 5, n, flat(b.temp)),
+        .ffn => try e.projections(id + 6, n, &.{ flat(b.swish), flat(b.up) }),
+        .down => try e.matrix(L.f, id + 8, n, flat(b.temp)),
+        .head => unreachable,
     }
-    e.inputs[b].fromPeak(&e.temp[b], @reduce(.Max, peak));
 }
 
-fn post(e: *Engine, b: usize, idx: usize) void {
-    const r = Cache.factor(&e.temp[b], 1e-8, 1);
-    for (&e.x[b], &e.temp[b], &e.norms[idx]) |*x, y, w| x.* += y * r * w;
-}
-
-fn beforeAttention(e: *Engine, b: usize) void {
-    e.pre(b, 0);
-}
-
-fn afterAttention(e: *Engine, b: usize) void {
-    e.inputs[b].quantize(&e.q[b]);
-}
-
-fn beforeFfn(e: *Engine, b: usize) void {
-    e.post(b, 1);
-    e.pre(b, 2);
-}
-
-fn afterGate(e: *Engine, b: usize) void {
-    e.inputs[b].quantize(&e.swish[b]);
-}
-
-fn afterFfn(e: *Engine, b: usize) void {
-    e.post(b, 3);
+pub fn attend(e: *Engine, l: usize, n: usize) !void {
+    const b = &e.block;
+    try e.cache.applyBatch(l, e.pos, b.rope[0..n], b.q[0..n], b.k[0..n], b.v[0..n], b.gate[0..n]);
 }
 
 // The last row can be materialized as model logits without touching
@@ -229,9 +199,9 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
         .rank => |count| count,
         .logits => 1,
     };
-    var n = ids.len;
-    if (n == 0 or n > e.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
-    e.pool.use(tune.phase(n).workers);
+    const n = ids.len;
+    if (n == 0 or n > e.block.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
+    e.use(n);
     try e.weights.start(1, outputs != 0);
     defer e.weights.stop();
     // Independent prompt lookups can fault on different embedding pages.
@@ -242,49 +212,27 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
 
         fn prepare(input: @This(), b: usize) void {
             const engine = input.engine;
-            if (engine.weights.mapping != null) engine.weights.mappedEmbed(input.ids[b], &engine.x[b]);
-            Cache.norm(&engine.x[b], null, 1e-5, 1);
-            engine.rope[b] = Cache.Rope.init(engine.pos + b);
+            if (engine.weights.mapping != null) engine.weights.mappedEmbed(input.ids[b], &engine.block.x[b]);
+            Cache.norm(&engine.block.x[b], null, 1e-5, 1);
+            engine.block.rope[b] = Cache.Rope.init(engine.pos + b);
         }
     };
     if (e.weights.mapping != null) {
         for (ids) |id| if (id >= L.vocab) return error.InvalidToken;
-    } else for (ids, 0..) |id, b| try e.weights.embed(id, &e.x[b]);
+    } else for (ids, 0..) |id, b| try e.weights.embed(id, &e.block.x[b]);
     Pool.tokens(&e.pool, n, Input{ .engine = e, .ids = ids }, Input.prepare);
     for (0..L.layers) |l| {
-        const id = L.base(l);
-        try e.readNorms(id);
-        Pool.tokens(&e.pool, n, e, beforeAttention);
-        try e.projections(id + 1, n, &.{ flat(e.q), flat(e.k), flat(e.v), flat(e.gate) });
-        try e.cache.applyBatch(l, e.pos, e.rope[0..n], e.q[0..n], e.k[0..n], e.v[0..n], e.gate[0..n]);
-        // Once the last layer has saved every KV, only the requested
-        // suffix needs an output projection, residual and FFN.
-        if (l + 1 == L.layers and outputs < n) {
-            if (outputs == 0) break;
-            @memmove(e.x[0..outputs], e.x[n - outputs .. n]);
-            @memmove(e.q[0..outputs], e.q[n - outputs .. n]);
-            n = outputs;
-            e.pool.use(tune.phase(n).workers);
-        }
-        Pool.tokens(&e.pool, n, e, afterAttention);
-        try e.matrix(L.q, id + 5, n, flat(e.temp));
-        Pool.tokens(&e.pool, n, e, beforeFfn);
-        try e.projections(id + 6, n, &.{ flat(e.swish), flat(e.up) });
-        Pool.tokens(&e.pool, n, e, afterGate);
-        try e.matrix(L.f, id + 8, n, flat(e.temp));
-        Pool.tokens(&e.pool, n, e, afterFfn);
+        try e.readNorms(L.base(l));
+        try e.block.run(&e.pool, e, l, n, outputs);
         if (e.features.len != 0 and l % 12 == 1) for (0..n) |b| {
-            e.features[b][l / 12] = e.x[b];
+            e.features[b][l / 12] = e.block.x[b];
         };
     }
-    if (e.weights.cold < L.parts.len) e.batch = e.x.len;
+    if (e.weights.cold < L.parts.len) e.batch = e.block.x.len;
     e.pos += ids.len;
     if (outputs == 0) return;
     try e.readNorms(L.last);
-    for (e.x[0..outputs], 0..) |*x, i| {
-        Cache.norm(x, &e.norms[0], 1e-5, 1);
-        e.inputs[i].quantize(x);
-    }
+    e.block.finish(outputs);
     if (output == .logits) {
         try e.matrix(L.h, L.last + 1, 1, output.logits);
     } else try e.vocabulary(outputs, if (e.sampler.seed == null) 1 else Sampler.k);
@@ -295,6 +243,10 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
 pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
     const id = L.last + 1;
     const s = L.parts[id];
+    const start = if (e.head_ns != null) Io.Timestamp.now(e.pool.io, .awake) else undefined;
+    defer if (e.head_ns) |ns| {
+        ns.* += @intCast(start.untilNow(e.pool.io, .awake).toNanoseconds());
+    };
     const workers = headWorkers(n);
     const partial = e.partial[0 .. n * workers];
     for (partial) |*top| top.* = .{ .limit = limit };
@@ -307,15 +259,24 @@ pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
         e.weights.release(id);
         off += bytes.len;
     }
-    for (partial[0..n], 0..) |*top, b| {
-        for (1..workers) |slot| top.merge(&partial[slot * n + b]);
-        try top.sort();
-    }
 }
 
-pub fn row(e: *const Engine, b: usize) []const Sampler.Entry {
-    const top = &e.partial[b];
-    return top.items[0..top.len];
+// Consume each row at most once. Rejected suffixes never need a merge.
+pub fn takeRow(e: *Engine, n: usize, b: usize) !*Sampler.Top {
+    return mergeRow(e.partial[0 .. n * headWorkers(n)], n, b);
+}
+
+pub fn mergeRow(partial: []Sampler.Top, n: usize, b: usize) !*Sampler.Top {
+    const top = &partial[b];
+    for (1..partial.len / n) |slot| top.merge(&partial[slot * n + b]);
+    if (top.len != top.limit) return error.InvalidLogits;
+    return top;
+}
+
+pub fn draw(e: *Engine, n: usize, b: usize, pos: usize) !Sampler.Entry {
+    const top = try e.takeRow(n, b);
+    try top.sort();
+    return e.sampler.pick(pos, top.items[0..top.len]);
 }
 
 // A virtual mapping can exceed physical RAM. Reuse each weight page

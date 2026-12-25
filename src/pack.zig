@@ -270,7 +270,7 @@ test "fragmented header and norm, duplicate key and incomplete checkpoint" {
 }
 // Q1 and Q2 have the same section sizes. Move the original nibbles and
 // FP16 pairs without dequantizing. Embeddings stay directly row-addressable.
-fn transpose(comptime to_stripes: bool, planar: []align(2) u8, striped: []align(2) u8, k: usize, rows: usize) void {
+pub fn transpose(comptime to_stripes: bool, planar: []align(2) u8, striped: []align(2) u8, k: usize, rows: usize) void {
     const groups = k / 256;
     const count = rows * groups;
     const blocks = std.mem.bytesAsSlice(q4.Stripe, striped);
@@ -500,6 +500,38 @@ test "fused vocabulary selection and logit export match full rows with a short t
             for (&ref, 0..) |*v, i| v.* = .{ .id = @intCast(i), .raw = full[b * rows + i] };
             std.mem.sortUnstable(Sampler.Entry, &ref, {}, Sampler.Entry.better);
             try std.testing.expectEqualSlices(Sampler.Entry, ref[0..Sampler.k], &top.items);
+        }
+    }
+}
+
+test "short verification kernels match planar projections including tails" {
+    const Pool = @import("pool.zig");
+    const a = std.testing.allocator;
+    const k = 512;
+    const rows = 48;
+    var planar: [rows * k / 256 * 132]u8 align(64) = undefined;
+    var striped: @TypeOf(planar) align(64) = undefined;
+    var rng = std.Random.DefaultPrng.init(42);
+    q4.synthetic(rng.random(), &planar, k, 16);
+    transpose(true, &planar, &striped, k, 16);
+    const inputs = try a.alloc(q4.Input, 32);
+    defer a.free(inputs);
+    for (inputs) |*x| {
+        var row: [k]f32 = undefined;
+        for (&row) |*v| v.* = rng.random().float(f32) * 2 - 1;
+        x.quantize(&row);
+    }
+    var pool: Pool = .{ .io = std.testing.io };
+    var y: [rows * 32]f32 = undefined;
+    var z: [rows * 32]f32 = undefined;
+    for ([_]usize{ 1, 2, 3, 4, 7, 8, 12, 15, 16, 24, 32 }) |n| {
+        pool.run(Pool.matrix(k, q4.Dot.native(q4.width), .stripe2, 0, 32, 16, &planar, inputs[0..n], &y, rows));
+        inline for (.{ q4.Mode.stripe4, .half8, .mm4, .mm8_16 }) |mode| {
+            const path = comptime if (mode == .half8) q4.Dot.vnni256 else q4.Dot.native(16);
+            if (comptime !path.supports(mode)) continue;
+            @memset(&z, std.math.nan(f32));
+            pool.run(Pool.matrix(k, path, mode, 0, 32, null, &striped, inputs[0..n], &z, rows));
+            try std.testing.expectEqualSlices(f32, y[0 .. n * rows], z[0 .. n * rows]);
         }
     }
 }
