@@ -434,6 +434,7 @@ const Report = struct {
     reader: u16 = tune.reader,
     verify_us: [2][2]u32 = tune.verify_us,
     verify: []const Schedule.Kernel = &.{},
+    down5_rows: u8 = tune.down5_rows,
     plan: ?u64 = tune.plan_id,
     prefetch: usize = tune.prefetch,
     cutoff: usize = tune.cutoff,
@@ -576,6 +577,7 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
     }
     for (Schedule.widths, r.verify) |n, job| {
         if (job.workers != 0) try w.print(Tuner.verify_row, .{ n, @tagName(job.mode), job.isa(false), job.workers, job.rows, job.dot.bytes() });
+        if (n == 5 and r.down5_rows != 0) try w.print("verify5 down    {d} rows\n", .{r.down5_rows});
     }
     if (base) |old| {
         if (r.settings.profile != old.settings.profile)

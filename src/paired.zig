@@ -44,6 +44,7 @@ pub const Check = enum {
     prompt_mix,
     verify4,
     verify5,
+    verify5_down,
     verify6,
     verify7,
     verify5_zip,

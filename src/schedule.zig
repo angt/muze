@@ -68,6 +68,15 @@ pub const Kernel = extern struct {
     }
 };
 
+// Gate/up and down share a kernel, but down has a third as many rows.
+// A zero cap keeps the normal partition, including on cross builds.
+pub fn limitDown5(j: *Pool.Job, rows: u8) void {
+    if (rows == 0 or j.x.len != 5 or j.block <= rows) return;
+    const count = j.data.len / (L.f / 256 * 132);
+    j.block = rows;
+    j.count = (count + rows - 1) / rows;
+}
+
 pub const Profile = extern struct {
     jobs: [stages.len]Kernel = @splat(.{}),
     teams: [attention.len]u8 = @splat(0),
@@ -150,4 +159,26 @@ pub fn boundaries(decode: usize, prompt: usize, profiles: [3]Profile, verify: Ve
         i += 1;
     }
     return ids;
+}
+
+test "width five down jobs keep the final partial stripe and the output stride" {
+    const rows = 48;
+    var data: [rows * (L.f / 256 * 132)]u8 align(64) = undefined;
+    var inputs: [6]q4.Input = undefined;
+    var out: [5 * L.h]f32 = undefined;
+    var j = Pool.matrix(L.f, .simd, .stripe4, 0, 128, null, &data, &inputs, &out, L.h);
+    limitDown5(&j, 32);
+    try std.testing.expectEqual(128, j.block);
+    j.x = inputs[0..5];
+    limitDown5(&j, 0);
+    try std.testing.expectEqual(128, j.block);
+    limitDown5(&j, 32);
+    try std.testing.expectEqual(32, j.block);
+    try std.testing.expectEqual(2, j.count);
+    try std.testing.expectEqual(L.h, j.stride);
+    j.block = 16;
+    j.count = 3;
+    limitDown5(&j, 32);
+    try std.testing.expectEqual(16, j.block);
+    try std.testing.expectEqual(3, j.count);
 }

@@ -85,6 +85,12 @@ fn phaseIndex(n: usize) usize {
 }
 
 pub fn projection(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []const q4.Input, out: []f32, stripes: bool, rows: usize) Pool.Job {
+    var j = projectionJob(k, s, bytes, inputs, out, stripes, rows);
+    if (k == L.f) Schedule.limitDown5(&j, tune.down5_rows);
+    return j;
+}
+
+inline fn projectionJob(comptime k: usize, s: L.Section, bytes: []const u8, inputs: []const q4.Input, out: []f32, stripes: bool, rows: usize) Pool.Job {
     const tile = if (stripes) null else L.tileRows(s.n, rows);
     const stage = Schedule.Stage.from(s.kind);
     const n = inputs.len;

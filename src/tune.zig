@@ -139,6 +139,7 @@ const Plan = extern struct {
 
     profiles: [3]Profile = @splat(.{}),
     verify: Schedule.Verify = @splat(.{}),
+    down5_rows: u8 = 0,
 
     fn teamSize(p: Plan) usize {
         var count = @max(p.decode.workers, p.prompt.workers);
@@ -176,7 +177,10 @@ const Plan = extern struct {
         if (old.coupled(new) and !(decode and prompt)) return old;
         var p = old;
         if ((old.decode.mode == .planar) != (new.decode.mode == .planar)) p.profiles = @splat(.{});
-        if (old.coupled(new)) p.verify = @splat(.{});
+        if (old.coupled(new)) {
+            p.verify = @splat(.{});
+            p.down5_rows = 0;
+        }
         if (decode) p.decode = new.decode;
         if (prompt) {
             p.prompt = new.prompt;
@@ -214,6 +218,7 @@ const Plan = extern struct {
     }
 
     fn valid(p: Plan, h: *const Host) bool {
+        if (p.down5_rows != 0 and p.down5_rows != 32) return false;
         for (p.verify, Schedule.widths) |job, n| if (!p.validKernel(job, n) or job.prefetch != 0) return false;
         if (p.teamSize() > h.threads()) return false;
         for (p.profiles, 0..) |profile, i| {
@@ -702,6 +707,7 @@ const Graph = struct {
         g.work = f.layer(kernel, n);
         const b = &g.block;
         g.work.setBatch(b.inputs[0..n]);
+        Schedule.limitDown5(&g.work.jobs[7], g.plan.down5_rows);
         const out = .{ b.q, b.k, b.v, b.gate, b.temp, b.swish, b.up, b.temp };
         inline for (&g.work.jobs, out) |*j, y| j.out = Block.flat(y);
     }
@@ -851,6 +857,7 @@ const TrialGraph = struct {
             if (t.check == verifyCheck(n)) return g.run(n, Graph.cycle, Graph.cycle_rows);
         }
         return switch (t.check) {
+            .verify5_down => g.run(5, Graph.cycle, Graph.cycle_rows),
             .prompt, .prompt_pin => g.prefill(),
             .prompt_mix => g.run(g.plan.batch, 1, 0),
             .pair_mix => g.time(1),
@@ -1152,6 +1159,24 @@ fn tuneVerify(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !
     }
 }
 
+// Only challenge the down partition. Compare with the uncapped plan on
+// retunes, preserving the incumbent when the full cycle is inconclusive.
+fn tuneDown5(tests: *Paired, h: *const Host, g: *Graph) !void {
+    var proposed = g.plan.*;
+    proposed.down5_rows = if (g.plan.down5_rows == 0) 32 else 0;
+    var other = g.*;
+    other.plan = &proposed;
+    g.use(5);
+    other.use(5);
+    if (g.work.jobs[7].block == other.work.jobs[7].block) {
+        g.plan.down5_rows = 0;
+        return;
+    }
+    const expected = verifyDigest(g, 5);
+    if (verifyDigest(&other, 5) != expected) return error.VerifyOutputMismatch;
+    if (try improves(tests, h, g, &other, .verify5_down)) g.plan.down5_rows = proposed.down5_rows;
+}
+
 fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: bool) !Plan {
     const a = init.arena.allocator();
     var f = try Fixture.init(a);
@@ -1232,6 +1257,7 @@ fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: boo
         try tuneAttention(&tests, a, &graph, teams.list());
         try tuneStages(&tests, h, &graph, teams.list());
         try tuneVerify(&tests, h, &graph, teams.list());
+        try tuneDown5(&tests, h, &graph);
     }
     pool = .{ .io = init.io };
     try graph.startPool(&pool, h);
@@ -1341,7 +1367,7 @@ const Cache = extern struct {
     checksum: u64,
     plan: Plan,
 
-    const current = 7;
+    const current = 8;
 
     fn name(buf: *[32]u8, version: u8, machine: u64) []const u8 {
         return std.fmt.bufPrint(buf, "muze-v{d}-{x}", .{ version, machine }) catch unreachable;
@@ -1351,7 +1377,7 @@ const Cache = extern struct {
         var path: [32]u8 = undefined;
         var buf: [@sizeOf(Cache) + 1]u8 = undefined;
         // An incompatible experiment must not hide a valid older plan.
-        inline for (.{ current, 6, 5, 4, 3, 2, 1 }) |version| {
+        inline for (.{ current, 7, 6, 5, 4, 3, 2, 1 }) |version| {
             const data = dir.readFile(io, name(&path, version, machine), &buf) catch |err| switch (err) {
                 error.FileNotFound => "",
                 else => return err,
@@ -1375,6 +1401,7 @@ const Cache = extern struct {
 
     fn legacyWidths(comptime version: u8) []const usize {
         return switch (version) {
+            7 => &.{ 4, 5, 6, 7, 8, 12, 16 },
             5, 6 => &.{ 4, 5, 6, 8, 12, 16 },
             4 => &.{ 4, 8, 12, 16 },
             else => &.{},
@@ -1471,6 +1498,7 @@ pub fn checkConfig(comptime t: type) void {
         .decode = undefined,
         .prompt = undefined,
         .verify = Schedule.verification(t),
+        .down5_rows = t.down5_rows,
         .profiles = .{ Profile.from(t.decode), Profile.from(t.pair), Profile.from(t.prompt) },
         .pin = @intFromBool(t.cores[0] != host.any),
         .pair = .{ .local = Heads.from(t.pair), .global = Heads.from(t.pair.global), .long = Heads.from(t.pair.long) },
@@ -1574,6 +1602,7 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
         \\pub fn phase(n: usize) Phase { return if (n < cutoff) decode else prompt; }
         \\
     );
+    try w.writer.print("pub const down5_rows: u8 = {d};\n", .{plan.down5_rows});
     try w.writer.print("pub const verify = [{d}]Job{{", .{plan.verify.len});
     for (plan.verify) |job| try emitJob(&w.writer, job);
     try w.writer.writeAll("};\n");
@@ -1586,6 +1615,7 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     try plan.prompt.emit(&w.writer, "prompt", plan.profiles[2]);
     for (Schedule.widths, plan.verify) |n, job| {
         if (job.workers != 0) std.debug.print(verify_row, .{ n, @tagName(job.mode), job.isa(false), job.workers, job.rows, job.dot.bytes() });
+        if (n == 5 and plan.down5_rows != 0) std.debug.print("verify5 down    {d} rows\n", .{plan.down5_rows});
     }
     try cwd.writeFile(init.io, .{ .sub_path = args[1], .data = w.written() });
 }
@@ -1748,6 +1778,11 @@ test "cache rejects truncated, foreign and silently changed plans" {
     try std.testing.expectEqualDeep(p, Cache.read(bytes, &h, 34).?.plan);
     try std.testing.expect(Cache.read(bytes[0 .. bytes.len - 1], &h, 34) == null);
     try std.testing.expect(Cache.read(bytes, &h, 35) == null);
+    c.plan.down5_rows = 32;
+    try std.testing.expect(c.plan.valid(&h) and Cache.read(bytes, &h, 34) == null);
+    c.plan.down5_rows = 8;
+    try std.testing.expect(!c.plan.valid(&h));
+    c.plan.down5_rows = 0;
     c.plan.batch /= 2;
     try std.testing.expect(c.plan.valid(&h) and Cache.read(bytes, &h, 34) == null);
 }
@@ -1761,8 +1796,8 @@ test "cache migration preserves verification kernels by width and ignores incomp
     const eight = Kernel{ .dot = .simd, .mode = .stripe4, .workers = 2, .rows = 32 };
     const machine = 0x22;
     const incompatible: [@sizeOf(Cache) + 1]u8 = @splat(0);
-    try tmp.dir.writeFile(io, .{ .sub_path = "muze-v7-22", .data = &incompatible });
-    inline for (.{ 4, 5, 6 }) |version| {
+    try tmp.dir.writeFile(io, .{ .sub_path = "muze-v8-22", .data = &incompatible });
+    inline for (.{ 4, 5, 6, 7 }) |version| {
         const five = Kernel{ .dot = .simd, .mode = .tile5, .workers = 2, .rows = 64 };
         var old = Cache.Legacy(version){ .source = 12, .checksum = 0, .plan = .{
             .decode = p.decode,
@@ -1773,7 +1808,11 @@ test "cache migration preserves verification kernels by width and ignores incomp
             .batch = p.batch,
             .verify_us = p.verify_us,
             .profiles = p.profiles,
-            .verify = if (version == 4) .{ .{}, eight, .{}, .{} } else .{ .{}, five, .{}, eight, .{}, .{} },
+            .verify = switch (version) {
+                4 => .{ .{}, eight, .{}, .{} },
+                7 => .{ .{}, five, .{}, .{}, eight, .{}, .{} },
+                else => .{ .{}, five, .{}, eight, .{}, .{} },
+            },
         } };
         var hash = std.hash.Wyhash.init(old.source ^ machine);
         std.hash.autoHash(&hash, old.plan);
