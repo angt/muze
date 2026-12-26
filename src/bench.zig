@@ -29,7 +29,7 @@ pub const usage = std.fmt.comptimePrint(
     \\  local256 and global256 run the same attention at 256 tokens
     \\  Optional cases for 2 and 16 queries at 2K local and 32K global
     \\    local_pair  global_pair  local_prompt  global_prompt
-    \\  verify4  verify8  verify12  verify16   layer projections at each width
+    \\  verify4  verify5  verify6  verify7  verify8  verify12  verify16   layer projections at each width
     \\  draft_head   full draft head for --draft 4
     \\
     \\Chat uses a local model. Run 'muze download' first.
@@ -393,7 +393,7 @@ const Report = struct {
     cores: []const u16 = &tune.cores,
     reader: u16 = tune.reader,
     verify_us: [2][2]u32 = tune.verify_us,
-    verify: Schedule.Verify = @splat(.{}),
+    verify: []const Schedule.Kernel = &.{},
     plan: ?u64 = tune.plan_id,
     prefetch: usize = tune.prefetch,
     cutoff: usize = tune.cutoff,
@@ -761,7 +761,7 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !
     const base = if (b.compare) |path| try Report.load(a, io, path, machine) else null;
     const settings = if (base) |old| old.settings else b.settings;
     if (b.settings.mode == .check and settings.mode != .check) return error.ExpectedCheckReport;
-    var report = Report{ .version = 1, .host_id = machine, .settings = settings, .verify = comptime Schedule.verification(tune) };
+    var report = Report{ .version = 1, .host_id = machine, .settings = settings, .verify = comptime &Schedule.verification(tune) };
     var file = if (b.save) |path| try newReport(.cwd(), io, path) else null;
     defer if (file) |*f| f.deinit(io);
     if (b.json or file != null or base != null) report.executable = executableId(io);

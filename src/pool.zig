@@ -13,6 +13,10 @@ pub const Job = struct {
     block: usize = 0,
     packed_rows: usize = 0,
     x: []const q4.Input = &.{},
+    zip: if (q4.Dot.sdot.available()) struct {
+        prepare: ?*const fn (*Pool, []const Job) void = null,
+        codes: [*]const i8 = undefined,
+    } else struct {} = .{},
     vectors: []const f32 = &.{},
     out: []f32,
     stride: usize,
@@ -77,14 +81,18 @@ pub const Mode = q4.Mode;
 
 // row_tile describes the planar Q1 file. Q2 always uses 16-row stripes.
 pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, comptime ahead: usize, block: usize, row_tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Job {
-    const reuse = switch (mode) {
+    const reuse = comptime switch (mode) {
         .stripe2, .masked, .ahead => 2,
         .stripe8, .half8, .mm8, .mm8_16, .mm8_32, .mm8_128 => 8,
         .stripe4, .half4, .mm4, .planar => 4,
-        _ => unreachable,
+        else => mode.exactBatch().?,
     };
     const row_bytes = k / 256 * 132;
     const kernel = struct {
+        fn prepare(pool: *Pool, jobs: []const Job) void {
+            pool.interleave(k, reuse, jobs);
+        }
+
         fn run(j: *const Job, i: usize) void {
             var first = i * j.block;
             const end = @min(first + j.block, j.data.len / row_bytes);
@@ -114,17 +122,33 @@ pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, com
             var row = first;
             while (row < end) : (row += 16) {
                 const stripe = groups[row / 16 * (k / 256) ..][0 .. k / 256];
+                if (comptime mode.exactBatch()) |batch| {
+                    const codes = if (comptime mode.interleaved()) j.zip.codes else {};
+                    q4.Stripe.mul(stripe, path, batch, mode, ahead, j.x, codes, j.out[row..], j.stride);
+                    continue;
+                }
                 var b: usize = done;
                 inline for (.{ 8, 4, 2, 1 }) |batch| {
                     if (batch > reuse) continue;
                     while (b + batch <= j.x.len) : (b += batch)
-                        q4.Stripe.mul(stripe, path, batch, mode, ahead, j.x[b..], j.out[b * j.stride + row ..], j.stride);
+                        q4.Stripe.mul(stripe, path, batch, mode, ahead, j.x[b..], {}, j.out[b * j.stride + row ..], j.stride);
                 }
             }
         }
     };
     std.debug.assert(row_tile != null or block % 16 == 0);
-    return .{ .data = data, .count = std.math.divCeil(usize, data.len / row_bytes, block) catch unreachable, .block = block, .packed_rows = row_tile orelse 0, .x = x, .stride = stride, .out = out, .kernel = if (row_tile != null) kernel.run else kernel.stripes };
+    if (comptime mode.exactBatch()) |batch| std.debug.assert(x.len == batch);
+    return .{
+        .data = data,
+        .count = std.math.divCeil(usize, data.len / row_bytes, block) catch unreachable,
+        .block = block,
+        .packed_rows = row_tile orelse 0,
+        .zip = if (comptime mode.interleaved()) .{ .prepare = if (row_tile == null) kernel.prepare else null } else .{},
+        .x = x,
+        .stride = stride,
+        .out = out,
+        .kernel = if (row_tile != null) kernel.run else kernel.stripes,
+    };
 }
 
 io: Io,
@@ -242,6 +266,45 @@ pub fn run(p: *Pool, j: Job) void {
 // Independent projections sharing one input can use the same wake/barrier.
 pub fn runMany(p: *Pool, jobs: []const Job) void {
     std.debug.assert(jobs.len != 0);
+    if (comptime q4.Dot.sdot.available()) {
+        if (jobs[0].zip.prepare) |prepare| return prepare(p, jobs);
+    }
+    p.dispatch(jobs);
+}
+
+// Each 32-byte pair addresses the low and high nibbles of four stripe words.
+// Pack once per dispatch, shared by Q/K/V/gate or both MLP projections.
+fn interleave(p: *Pool, comptime k: usize, comptime n: usize, jobs: []const Job) void {
+    const x = jobs[0].x;
+    std.debug.assert(x.len == n);
+    var codes: [n * k]i8 align(64) = undefined;
+    for (0..k / 256) |g| {
+        for (0..8) |i| {
+            const off = g * 256 + i * 16;
+            inline for (0..n) |b| {
+                const pair = codes[((g * 8 + i) * n + b) * 32 ..][0..32];
+                pair[0..16].* = x[b].q[off..][0..16].*;
+                pair[16..32].* = x[b].q[off + 128 ..][0..16].*;
+            }
+        }
+    }
+    var batch: [4]Job = undefined;
+    var up: Job = undefined;
+    for (jobs, batch[0..jobs.len]) |job, *j| {
+        std.debug.assert(job.x.ptr == x.ptr and job.x.len == n and job.zip.prepare == jobs[0].zip.prepare);
+        j.* = job;
+        j.zip.codes = &codes;
+        if (job.up) |u| {
+            std.debug.assert(jobs.len == 1 and u.x.ptr == x.ptr and u.zip.prepare == job.zip.prepare);
+            up = u.*;
+            up.zip.codes = &codes;
+            j.up = &up;
+        }
+    }
+    p.dispatch(batch[0..jobs.len]);
+}
+
+fn dispatch(p: *Pool, jobs: []const Job) void {
     const active = if (jobs[0].workers != 0) jobs[0].workers - 1 else p.active;
     if (active == 0 or (jobs.len == 1 and jobs[0].count == 1)) {
         for (jobs) |*j| for (0..j.count) |i| j.execute(i, 0);

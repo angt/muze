@@ -207,6 +207,7 @@ const Plan = extern struct {
     fn validKernel(p: Plan, j: Kernel, width: usize) bool {
         if (j.workers == 0) return std.meta.eql(j, Kernel{});
         if (!j.dot.supports(j.mode) or (j.mode == .planar) != (p.decode.mode == .planar)) return false;
+        if (j.mode.exactBatch()) |n| if (width != n) return false;
         if (j.dot == .sdot and j.mode == .half8 and width != 8) return false;
         if (!std.math.isPowerOfTwo(j.rows) or j.rows < (if (j.mode == .planar) @as(u8, 8) else 16) or j.rows > 128) return false;
         return std.mem.findScalar(u8, j.mode.prefetches(), j.prefetch) != null;
@@ -844,7 +845,8 @@ const TrialGraph = struct {
         const g = t.graphs[i];
         if (t.check == .decode_pin or t.check == .prompt_pin) place(t.host, g.plan.pin);
         inline for (Schedule.widths) |n| {
-            if (t.check == verifyCheck(n) or (n == 8 and t.check == .verify8_sdot))
+            const sdot = comptime sdotTrial(n);
+            if (t.check == verifyCheck(n) or (sdot != null and t.check == sdot.?.check))
                 return g.run(n, Graph.cycle, Graph.cycle_rows);
         }
         return switch (t.check) {
@@ -881,8 +883,10 @@ fn improves(tests: *Paired, h: *const Host, g: *Graph, next: *Graph, check: Pair
     var b = Pool{ .io = g.pool.io };
     try before.startPool(&a, h);
     defer a.stop();
-    // The SDOT trial repeats the incumbent's team in the width-eight slot.
-    const shared = check == .verify8_sdot or std.meta.eql(p.teams(), q.teams());
+    const shared = std.meta.eql(p.teams(), q.teams()) or switch (check) {
+        .verify5_zip, .verify6_zip, .verify7_zip, .verify8_sdot => true,
+        else => false,
+    };
     if (shared) {
         after.pool = &a;
         after.cache.pool = &a;
@@ -997,7 +1001,8 @@ fn nominate(f: Fixture, pool: *Pool, stage: Stage, base: Kernel, current: Kernel
         var time: i64 = std.math.maxInt(i64);
         for (modes) |mode| {
             if ((mode == .planar) != (base.mode == .planar) or !dot.supports(mode)) continue;
-            if (dot == .sdot and mode == .half8) continue; // Tested directly in tuneVerify.
+            if (mode.exactBatch()) |batch| if (batch != n) continue;
+            if (mode.interleaved() or (dot == .sdot and mode == .half8)) continue; // Tested directly in tuneVerify.
             if (n == 1 and mode != .planar and mode != .stripe2 and mode != .masked and mode != .ahead) continue;
             if (n > 1 and !promptMode(mode, @intCast(n)) and !(n >= 8 and mode == .mm8_16)) continue;
             if (n == 2 and mode != .planar and mode != .stripe2) continue;
@@ -1066,6 +1071,16 @@ fn verifyCheck(comptime n: usize) Paired.Check {
     return @field(Paired.Check, std.fmt.comptimePrint("verify{d}", .{n}));
 }
 
+fn sdotTrial(comptime n: usize) ?struct { mode: Mode, check: Paired.Check } {
+    return switch (n) {
+        5 => .{ .mode = .zip5, .check = .verify5_zip },
+        6 => .{ .mode = .zip6, .check = .verify6_zip },
+        7 => .{ .mode = .zip7, .check = .verify7_zip },
+        8 => .{ .mode = .half8, .check = .verify8_sdot },
+        else => null,
+    };
+}
+
 fn verifyDigest(g: *Graph, n: usize) u64 {
     _ = g.run(n, Graph.cycle, Graph.cycle_rows);
     return std.hash.Wyhash.hash(g.work.digest(.head), std.mem.sliceAsBytes(g.block.x[0..n]));
@@ -1093,7 +1108,9 @@ fn tuneVerify(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !
         const saved = plan.verify[i];
         const current = if (saved.workers != 0) saved else plan.profiles[phase].get(.ffn, base).short();
         g.pool.use(current.workers);
-        var best = nominate(g.f, g.pool, .ffn, base, current, n, teams);
+        // The new tiles must not introduce another worker wakeup on decode.
+        const choices: []const usize = if (n >= 5 and n <= 7) &.{base.workers} else teams;
+        var best = nominate(g.f, g.pool, .ffn, base, current, n, choices);
         var fastest = stageTime(g.f, g.pool, .ffn, best, n, true);
         for (blocks) |rows| {
             if (rows == best.rows or (rows < 16 and best.mode != .planar)) continue;
@@ -1111,14 +1128,15 @@ fn tuneVerify(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !
         try confirmVerify(tests, h, g, i, if (std.meta.eql(best, base)) .{} else best, verifyCheck(n));
 
         // Challenge the selected Q2 graph without adding a worker boundary.
-        if (n == 8 and q4.Dot.sdot.available() and base.mode != .planar) {
+        const trial = comptime sdotTrial(n) orelse continue;
+        if (q4.Dot.sdot.available() and base.mode != .planar) {
             const pick = if (plan.verify[i].workers != 0) plan.verify[i] else base;
             try confirmVerify(tests, h, g, i, .{
                 .dot = .sdot,
-                .mode = .half8,
+                .mode = trial.mode,
                 .rows = pick.rows,
                 .workers = pick.workers,
-            }, .verify8_sdot);
+            }, trial.check);
         }
     }
 }
@@ -1312,6 +1330,31 @@ const Cache = extern struct {
     checksum: u64,
     plan: Plan,
 
+    const current = 7;
+
+    fn name(buf: *[32]u8, version: u8, machine: u64) []const u8 {
+        return std.fmt.bufPrint(buf, "muze-v{d}-{x}", .{ version, machine }) catch unreachable;
+    }
+
+    fn load(dir: Io.Dir, io: Io, h: *const Host, machine: u64) !?Cache {
+        var path: [32]u8 = undefined;
+        var buf: [@sizeOf(Cache) + 1]u8 = undefined;
+        // An incompatible experiment must not hide a valid older plan.
+        inline for (.{ current, 6, 5, 4, 3, 2, 1 }) |version| {
+            const data = dir.readFile(io, name(&path, version, machine), &buf) catch |err| switch (err) {
+                error.FileNotFound => "",
+                else => return err,
+            };
+            const saved = switch (version) {
+                current => read(data, h, machine),
+                1 => previous(data, h, machine),
+                else => migrate(version, data, h, machine),
+            };
+            if (saved) |c| return c;
+        }
+        return null;
+    }
+
     fn read(bytes: []const u8, h: *const Host, machine: u64) ?Cache {
         if (bytes.len != @sizeOf(Cache)) return null;
         const c = std.mem.bytesToValue(Cache, bytes);
@@ -1319,18 +1362,45 @@ const Cache = extern struct {
         return c;
     }
 
-    fn migrate(comptime version: u8, bytes: []const u8, h: *const Host, machine: u64) ?Cache {
-        const Old = extern struct {
+    fn legacyWidths(comptime version: u8) []const usize {
+        return switch (version) {
+            5, 6 => &.{ 4, 5, 6, 8, 12, 16 },
+            4 => &.{ 4, 8, 12, 16 },
+            else => &.{},
+        };
+    }
+
+    fn Legacy(comptime version: u8) type {
+        return extern struct {
             source: u64,
             checksum: u64,
-            plan: extern struct { decode: Pick, prompt: Pick, pair: Attention, cutoff: u8, pin: u8, batch: u16, verify_us: [2][2]u32, profiles: [if (version == 3) 3 else 0]Profile },
+            plan: extern struct {
+                decode: Pick,
+                prompt: Pick,
+                pair: Attention,
+                cutoff: u8,
+                pin: u8,
+                batch: u16,
+                verify_us: [2][2]u32,
+                profiles: [if (version >= 3) 3 else 0]Profile,
+                verify: [legacyWidths(version).len]Kernel,
+            },
         };
+    }
+
+    fn migrate(comptime version: u8, bytes: []const u8, h: *const Host, machine: u64) ?Cache {
+        const Old = Legacy(version);
         if (bytes.len != @sizeOf(Old)) return null;
         const c = std.mem.bytesToValue(Old, bytes);
         var hash = std.hash.Wyhash.init(c.source ^ machine);
         std.hash.autoHash(&hash, c.plan);
         if (hash.final() != c.checksum) return null;
-        const plan: Plan = .{ .decode = c.plan.decode, .prompt = c.plan.prompt, .pair = c.plan.pair, .cutoff = c.plan.cutoff, .pin = c.plan.pin, .batch = c.plan.batch, .verify_us = c.plan.verify_us, .profiles = if (version == 3) c.plan.profiles else @splat(.{}) };
+        const p = c.plan;
+        var plan = Plan{ .decode = p.decode, .prompt = p.prompt, .pair = p.pair, .cutoff = p.cutoff, .pin = p.pin, .batch = p.batch, .verify_us = p.verify_us };
+        if (version >= 3) plan.profiles = p.profiles;
+        for (p.verify, legacyWidths(version)) |job, n| {
+            plan.verify[std.mem.findScalar(usize, &Schedule.widths, n).?] = job;
+        }
         if (!plan.valid(h)) return null;
         return .{ .source = c.source, .checksum = plan.id(c.source ^ machine), .plan = plan };
     }
@@ -1427,23 +1497,13 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     var hash = std.hash.Wyhash.init(h.fingerprint());
     hash.update(@import("builtin").zig_version_string);
     const machine = hash.final();
-    const path = try std.fmt.allocPrint(a, "{s}/muze-v4-{x}", .{ args[2], machine });
     const cwd = Io.Dir.cwd();
-    var buf: [@sizeOf(Cache) + 1]u8 = undefined;
-    const saved = if (cwd.readFile(init.io, path, &buf)) |data| Cache.read(data, &h, machine) else |err| switch (err) {
-        error.FileNotFound => blk: {
-            const v3 = try std.fmt.allocPrint(a, "{s}/muze-v3-{x}", .{ args[2], machine });
-            if (Cache.migrate(3, cwd.readFile(init.io, v3, &buf) catch "", &h, machine)) |c| break :blk c;
-            const v2 = try std.fmt.allocPrint(a, "{s}/muze-v2-{x}", .{ args[2], machine });
-            if (Cache.migrate(2, cwd.readFile(init.io, v2, &buf) catch "", &h, machine)) |c| break :blk c;
-            const old = try std.fmt.allocPrint(a, "{s}/muze-v1-{x}", .{ args[2], machine });
-            break :blk Cache.previous(cwd.readFile(init.io, old, &buf) catch "", &h, machine);
-        },
-        else => return err,
-    };
+    const dir = try cwd.openDir(init.io, args[2], .{});
+    defer dir.close(init.io);
+    const saved = try Cache.load(dir, init.io, &h, machine);
     const key = if (frozen) blk: {
         const c = saved orelse {
-            std.log.err("no compatible saved plan, run zig build first", .{});
+            std.log.err("no compatible plan for this host and Zig version in {s}, run zig build first", .{args[2]});
             return error.NoSavedPlan;
         };
         std.debug.print("Frozen ", .{});
@@ -1464,7 +1524,8 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
         const p = try search(init, &h, if (saved) |c| c.plan else null, saved != null and saved.?.source == key);
         if (!p.valid(&h)) return error.InvalidPlan;
         const cache = Cache{ .source = key, .checksum = p.id(key ^ machine), .plan = p };
-        var tmp = try cwd.createFileAtomic(init.io, path, .{ .replace = true });
+        var path: [32]u8 = undefined;
+        var tmp = try dir.createFileAtomic(init.io, Cache.name(&path, Cache.current, machine), .{ .replace = true });
         defer tmp.deinit(init.io);
         try tmp.file.writeStreamingAll(init.io, std.mem.asBytes(&cache));
         try tmp.replace(init.io);
@@ -1598,6 +1659,25 @@ test "verification preserves untested widths and validates its team and layout" 
     try std.testing.expectEqual(Mode.mm8_16, job.mode);
 }
 
+test "fixed verification tiles never leak to a different batch or a phase" {
+    const h = Host{ .performance = 4, .page = 4096 };
+    var p = Plan.initial(&h);
+    for (modes) |mode| {
+        const batch = mode.exactBatch() orelse continue;
+        const dot = if (mode.interleaved()) q4.Dot.sdot else q4.Dot.native(q4.width);
+        const tile = Kernel{ .dot = dot, .mode = mode, .rows = 128, .workers = 4 };
+        if (mode.interleaved()) try std.testing.expect(!q4.Dot.simd.supports(mode));
+        for (Schedule.widths, &p.verify) |n, *job| {
+            job.* = tile;
+            try std.testing.expectEqual(batch == n and dot.available(), p.valid(&h));
+            job.* = .{};
+        }
+        p.profiles[2].jobs[0] = tile;
+        try std.testing.expect(!p.valid(&h));
+        p.profiles[2].jobs[0] = .{};
+    }
+}
+
 test "SDOT half8 is only valid for Q2 verification at width eight" {
     const h = Host{ .performance = 4, .page = 4096 };
     var p = Plan.initial(&h);
@@ -1659,6 +1739,42 @@ test "cache rejects truncated, foreign and silently changed plans" {
     try std.testing.expect(Cache.read(bytes, &h, 35) == null);
     c.plan.batch /= 2;
     try std.testing.expect(c.plan.valid(&h) and Cache.read(bytes, &h, 34) == null);
+}
+
+test "cache migration preserves verification kernels by width and ignores incompatible files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const h = Host{ .performance = 2, .page = 4096 };
+    const p = Plan.initial(&h);
+    const eight = Kernel{ .dot = .simd, .mode = .stripe4, .workers = 2, .rows = 32 };
+    const machine = 0x22;
+    const incompatible: [@sizeOf(Cache) + 1]u8 = @splat(0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "muze-v7-22", .data = &incompatible });
+    inline for (.{ 4, 5, 6 }) |version| {
+        const five = Kernel{ .dot = .simd, .mode = .tile5, .workers = 2, .rows = 64 };
+        var old = Cache.Legacy(version){ .source = 12, .checksum = 0, .plan = .{
+            .decode = p.decode,
+            .prompt = p.prompt,
+            .pair = p.pair,
+            .cutoff = p.cutoff,
+            .pin = p.pin,
+            .batch = p.batch,
+            .verify_us = p.verify_us,
+            .profiles = p.profiles,
+            .verify = if (version == 4) .{ .{}, eight, .{}, .{} } else .{ .{}, five, .{}, eight, .{}, .{} },
+        } };
+        var hash = std.hash.Wyhash.init(old.source ^ machine);
+        std.hash.autoHash(&hash, old.plan);
+        old.checksum = hash.final();
+        var path: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = Cache.name(&path, version, machine), .data = std.mem.asBytes(&old) });
+        const saved = (try Cache.load(tmp.dir, io, &h, machine)).?;
+        var expected = p;
+        if (version != 4) expected.verify[std.mem.findScalar(usize, &Schedule.widths, 5).?] = five;
+        expected.verify[std.mem.findScalar(usize, &Schedule.widths, 8).?] = eight;
+        try std.testing.expectEqualDeep(expected, saved.plan);
+    }
 }
 
 test "lookup timing reuse follows the kernels for one and two tokens" {

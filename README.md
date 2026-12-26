@@ -66,7 +66,7 @@ muze bench chat --draft 8 -n 32
 ```
 
 To time just the projection kernels without any downloads, run
-`muze bench draft_head verify4 verify8 verify12 verify16`.
+`muze bench draft_head verify4 verify5 verify6 verify7 verify8 verify12 verify16`.
 
 To compare builds, save a baseline and replay it after rebuilding.
 Choose a new filename for each baseline. Reports include the prompt and token IDs.

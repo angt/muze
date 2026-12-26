@@ -141,6 +141,7 @@ pub const Dot = enum(u8) {
 
     pub fn supports(d: Dot, mode: Mode) bool {
         if (!d.available()) return false;
+        if (mode.exactBatch() != null) return !mode.interleaved() or d == .sdot;
         // SDOT half8 is a verification override, never a phase default.
         if (mode == .half8) return d == .vnni256 or d == .sdot;
         if (!mode.supports(d.bytes())) return false;
@@ -206,7 +207,27 @@ pub const Mode = enum(u8) {
     mm8_32,
     mm8_128,
     half8,
+    tile5,
+    tile6,
+    tile7,
+    zip5,
+    zip6,
+    zip7,
     _,
+
+    // Verification only. Consume the stripe without a 4+2+1 tail.
+    pub fn exactBatch(mode: Mode) ?usize {
+        return switch (mode) {
+            .tile5, .zip5 => 5,
+            .tile6, .zip6 => 6,
+            .tile7, .zip7 => 7,
+            else => null,
+        };
+    }
+
+    pub fn interleaved(mode: Mode) bool {
+        return mode == .zip5 or mode == .zip6 or mode == .zip7;
+    }
 
     // Tokens sharing an unpacked weight tile. Keep the original mm8 name
     // for the 64-token block so existing tuning files still work.
@@ -422,15 +443,20 @@ pub const Stripe = extern struct {
         return @bitCast(@as(I, @splat(words[lane])));
     }
 
-    pub fn mul(groups: []const Stripe, comptime path: Dot, comptime batch: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, out: []f32, stride: usize) void {
-        @setEvalBranchQuota(8192);
-        if ((mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
-            return smallMM(batch, groups, x, out, stride);
-        const rows = if ((mode == .half4 or mode == .half8) and batch >= 4) 8 else 16;
-        inline for (0..16 / rows) |part| panel(groups, path, batch, rows, part * rows, mode, ahead, x, out, stride);
+    fn Codes(comptime mode: Mode) type {
+        return if (mode.interleaved()) [*]const i8 else void;
     }
 
-    inline fn panel(groups: []const Stripe, comptime path: Dot, comptime batch: usize, comptime rows: usize, comptime start: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, out: []f32, stride: usize) void {
+    pub fn mul(groups: []const Stripe, comptime path: Dot, comptime batch: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, codes: Codes(mode), out: []f32, stride: usize) void {
+        @setEvalBranchQuota(8192);
+        if (comptime (mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
+            return smallMM(batch, groups, x, out, stride);
+        const half_tile = comptime mode == .half4 or mode == .half8 or (mode.exactBatch() != null and path.bytes() < 64);
+        const rows = if (half_tile and batch >= 4) 8 else 16;
+        inline for (0..16 / rows) |part| panel(groups, path, batch, rows, part * rows, mode, ahead, x, codes, out, stride);
+    }
+
+    inline fn panel(groups: []const Stripe, comptime path: Dot, comptime batch: usize, comptime rows: usize, comptime start: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, interleaved: Codes(mode), out: []f32, stride: usize) void {
         const n = comptime path.bytes();
         const blocks = rows * 4 / n;
         const lanes = n / 4;
@@ -477,9 +503,10 @@ pub const Stripe = extern struct {
                         const lo = w & @as(W, @splat(15));
                         const hi = if (masked) w & @as(W, @splat(0xf0)) else w >> @splat(4);
                         inline for (0..batch) |b| {
-                            const q = x[b].q[g * 256 + i * 16 ..];
+                            const zip = comptime mode.interleaved();
+                            const q = if (zip) interleaved[((g * 8 + i) * batch + b) * 32 ..] else x[b].q[g * 256 + i * 16 ..].ptr;
                             const qlo = broadcast(n, q[0..16], j);
-                            const qhi = broadcast(n, q[128..144], j);
+                            const qhi = broadcast(n, if (zip) q[16..32] else q[128..144], j);
                             if (narrow) {
                                 pairs[b][z] += @"llvm.x86.avx2.pmadd.ub.sw"(lo, qlo);
                                 pairs[b][z] += @"llvm.x86.avx2.pmadd.ub.sw"(hi, qhi);
@@ -588,7 +615,7 @@ test "striped Q4 preserves every token at signed byte limits" {
         inline for (std.enums.values(Dot)) |path| {
             if (comptime !path.available()) continue;
             var out: [batch * 16]f32 = @splat(0);
-            Stripe.mul(&.{group}, path, batch, .stripe4, 0, x[0..batch], &out, 16);
+            Stripe.mul(&.{group}, path, batch, .stripe4, 0, x[0..batch], {}, &out, 16);
             for (x[0..batch], 0..) |*in, b| {
                 for (out[b * 16 ..][0..16]) |v| try std.testing.expectEqual(15 * in.sums[0], v);
             }

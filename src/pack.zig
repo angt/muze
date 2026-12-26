@@ -334,6 +334,7 @@ fn convert(io: Io, src: Io.File, dst: Io.File, header: *L.Header) !void {
 }
 
 test "striped and planar kernels agree across a half-full final job" {
+    @setEvalBranchQuota(4096);
     const Pool = @import("pool.zig");
     const a = std.testing.allocator;
     const k = 9 * 256; // Exercise the furthest hint and the unprefetched tail.
@@ -372,13 +373,12 @@ test "striped and planar kernels agree across a half-full final job" {
         inline for (std.enums.values(q4.Dot)) |path| {
             inline for (std.enums.values(Pool.Mode)) |mode| {
                 if (comptime mode == .planar or !path.supports(mode)) continue;
+                const n = comptime mode.exactBatch() orelse tokens;
                 inline for (comptime mode.prefetches()) |ahead| {
                     @memset(&z, std.math.nan(f32));
-                    pool.runMany(&.{
-                        Pool.matrix(k, path, mode, ahead, 32, tile, planar, inputs, &y, rows),
-                        Pool.matrix(k, path, mode, ahead, 128, null, striped, inputs, &z, rows),
-                    });
-                    try std.testing.expectEqualSlices(f32, &y, &z);
+                    pool.run(Pool.matrix(k, path, mode, ahead, 32, tile, planar, inputs[0..n], &y, rows));
+                    pool.run(Pool.matrix(k, path, mode, ahead, 128, null, striped, inputs[0..n], &z, rows));
+                    try std.testing.expectEqualSlices(f32, y[0 .. n * rows], z[0 .. n * rows]);
                 }
             }
         }

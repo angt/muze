@@ -105,7 +105,7 @@ pub const Profile = extern struct {
 };
 
 // Only override widths that beat the normal phase on this host.
-pub const widths = [_]usize{ 4, 8, 12, 16 };
+pub const widths = [_]usize{ 4, 5, 6, 7, 8, 12, 16 };
 pub const Verify = [widths.len]Kernel;
 
 pub fn verification(comptime t: type) Verify {

@@ -34,6 +34,9 @@ pub const Case = enum {
     local_prompt,
     global_prompt,
     verify4,
+    verify5,
+    verify6,
+    verify7,
     verify8,
     verify12,
     verify16,
@@ -273,6 +276,9 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
         .pair, .local_pair, .global_pair => 2,
         .draft_head => 3, // --draft 4 proposes three tokens
         .verify4 => 4,
+        .verify5 => 5,
+        .verify6 => 6,
+        .verify7 => 7,
         .verify8 => 8,
         .verify12 => 12,
         .verify16, .local_prompt, .global_prompt => 16,
@@ -335,7 +341,7 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
         .out => [2]usize{ 4, 5 },
         .gate, .prefill => [2]usize{ 5, 7 },
         .down => [2]usize{ 7, 8 },
-        .layer, .pair, .verify4, .verify8, .verify12, .verify16 => [2]usize{ 0, 8 },
+        .layer, .pair, .verify4, .verify5, .verify6, .verify7, .verify8, .verify12, .verify16 => [2]usize{ 0, 8 },
         .head, .draft_head => [2]usize{ 0, 0 },
         else => unreachable,
     };
