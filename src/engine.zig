@@ -9,6 +9,7 @@ const Sampler = @import("sampler.zig");
 const q4 = @import("q4.zig");
 const host = @import("host.zig");
 const Schedule = @import("schedule.zig");
+const Profile = @import("profile.zig");
 const Engine = @This();
 
 const Block = @import("block.zig");
@@ -25,6 +26,7 @@ partial: []Sampler.Top,
 sampler: Sampler = .{ .seed = null },
 dump: ?[]f32 = null,
 head_ns: ?*u64 = null,
+timer: ?Profile.Timer = null,
 features: []Feature,
 batch: usize,
 pos: usize = 0,
@@ -166,7 +168,14 @@ pub fn use(e: *Engine, n: usize) void {
     e.pool.use(Schedule.teamSize(tune, n));
 }
 
+pub inline fn lap(e: *Engine, comptime stage: Profile.Stage) void {
+    if (e.timer) |*t| t.lap(stage, Io.Timestamp.now(e.pool.io, .awake), e.weights.wait_ns.?);
+}
+
 pub fn project(e: *Engine, comptime stage: Schedule.Stage, l: usize, n: usize) !void {
+    // Block.run quantizes after attention and SwiGLU. The other two
+    // projections follow fused residual, RMSNorm and quantization work.
+    e.lap(comptime if (stage == .out or stage == .down) .quant else .norm);
     const id = L.base(l);
     const b = &e.block;
     switch (stage) {
@@ -176,11 +185,13 @@ pub fn project(e: *Engine, comptime stage: Schedule.Stage, l: usize, n: usize) !
         .down => try e.matrix(L.f, id + 8, n, flat(b.temp)),
         .head => unreachable,
     }
+    e.lap(comptime @field(Profile.Stage, @tagName(stage)));
 }
 
 pub fn attend(e: *Engine, l: usize, n: usize) !void {
     const b = &e.block;
     try e.cache.applyBatch(l, e.pos, b.rope[0..n], b.q[0..n], b.k[0..n], b.v[0..n], b.gate[0..n]);
+    if (L.local(l)) e.lap(.local) else e.lap(.global);
 }
 
 // The last row can be materialized as model logits without touching
@@ -204,6 +215,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     e.use(n);
     try e.weights.start(1, outputs != 0);
     defer e.weights.endTarget();
+    e.lap(.setup);
     // Independent prompt lookups can fault on different embedding pages.
     // Validate before dispatch so workers need no error channel.
     const Input = struct {
@@ -221,18 +233,22 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
         for (ids) |id| if (id >= L.vocab) return error.InvalidToken;
     } else for (ids, 0..) |id, b| try e.weights.embed(id, &e.block.x[b]);
     Pool.tokens(&e.pool, n, Input{ .engine = e, .ids = ids }, Input.prepare);
+    e.lap(.embed);
     for (0..L.layers) |l| {
         try e.readNorms(L.base(l));
         try e.block.run(&e.pool, e, l, n, outputs);
-        if (e.features.len != 0 and l % 12 == 1) for (0..n) |b| {
-            e.features[b][l / 12] = e.block.x[b];
-        };
+        if (e.features.len != 0 and l % 12 == 1) {
+            e.lap(.norm);
+            for (0..n) |b| e.features[b][l / 12] = e.block.x[b];
+            e.lap(.features);
+        }
     }
     if (e.weights.cold < L.parts.len) e.batch = e.block.x.len;
     e.pos += ids.len;
     if (outputs == 0) return;
     try e.readNorms(L.last);
     e.block.finish(outputs);
+    e.lap(.norm);
     if (output == .logits) {
         try e.matrix(L.h, L.last + 1, 1, output.logits);
     } else try e.vocabulary(outputs, if (e.sampler.seed == null) 1 else Sampler.k);
@@ -259,6 +275,7 @@ pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
         e.weights.release(id);
         off += bytes.len;
     }
+    e.lap(.head);
 }
 
 // Consume each row at most once. Rejected suffixes never need a merge.

@@ -6,6 +6,7 @@ const tune = @import("tune");
 const Schedule = @import("schedule.zig");
 const Tuner = @import("tune.zig");
 const Engine = @import("engine.zig");
+const Profile = @import("profile.zig");
 const Draft = @import("draft.zig");
 const host = @import("host.zig");
 const Micro = @import("micro.zig");
@@ -35,6 +36,7 @@ pub const usage = std.fmt.comptimePrint(
     \\Chat uses a local model. Run 'muze download' first.
     \\Use --lookup 0|2 to override auto lookup. Defaults to seed 42 and 16 tokens.
     \\Use --draft N for DFlash-2 with a local assistant. Use 'muze check' to verify generation.
+    \\Use --profile to break down decode time per target pass.
     \\
     \\--runs N        Repeat kernels (default {d}) or sessions (default 1)
     \\--save FILE     Show results and save a new report for --compare
@@ -52,6 +54,7 @@ pub const check_usage =
     \\
     \\--draft N       Check DFlash-2 with a local assistant (2..16 tokens)
     \\--lookup 2      Try matching history first with --draft
+    \\--profile       Break down decode time per target pass
     \\
     \\-n N            Maximum new tokens (minimum 3, default 16)
     \\--prompt TEXT   Use a custom prompt
@@ -78,6 +81,7 @@ const Settings = struct {
     ram: ?usize = null,
     lookup: ?usize = null,
     draft: usize = 0,
+    profile: bool = false,
     // Older reports may include a draft vocabulary limit. Only replay full runs.
     shortlist: ?usize = null,
 
@@ -143,6 +147,10 @@ pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
             configured = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--profile")) {
+            s.profile = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--greedy")) {
             if (s.mode == .micro) return error.ModelOption;
             greedy = true;
@@ -189,7 +197,7 @@ pub fn parse(a: std.mem.Allocator, args: []const [:0]const u8) !Bench {
     if (!greedy and s.seed == null) s.seed = 42;
     if (b.save != null and (b.json or b.compare != null)) return error.ConflictingReportOptions;
     if (b.compare != null and (configured or b.json)) return error.CompareReplaysSettings;
-    if (b.compare == null and model and s.mode == .micro) return error.ModelOption;
+    if (b.compare == null and (model or s.profile) and s.mode == .micro) return error.ModelOption;
     if (n != 0) s.cases = cases[0..n];
     try s.validate();
     return b;
@@ -285,6 +293,7 @@ const Session = struct {
     record_ns: u64 = 0,
     verify_ns: u64 = 0,
     target: Target = .{},
+    profile: ?Profile = null,
     lock_ns: u64 = 0,
     lock_peak: usize = 0,
     lock_reason: ?Str = null,
@@ -334,17 +343,44 @@ pub const Trace = struct {
         t.start_time = Io.Timestamp.now(e.pool.io, .awake);
     }
 
-    pub fn beginTarget(t: *Trace, e: *Engine) void {
-        e.head_ns = &t.result.target_head_ns;
-        t.read_bytes = e.weights.read_bytes + e.cache.spill_read;
-        t.usage = host.Usage.read();
+    pub fn begin(t: *Trace, e: *Engine, comptime part: Profile.Part, n: usize) Io.Timestamp {
+        const s = t.result;
+        switch (part) {
+            .target => {
+                e.head_ns = &s.target_head_ns;
+                t.read_bytes = e.weights.read_bytes + e.cache.spill_read;
+                t.usage = host.Usage.read();
+            },
+            .draft => e.head_ns = &s.draft_head_ns,
+            .record => {},
+        }
+        const since = Io.Timestamp.now(e.pool.io, .awake);
+        if (s.profile) |*p| {
+            e.timer = p.begin(part, since, e.weights.wait_ns.?);
+            if (part == .target and n == s.draft) p.full_passes += 1;
+        }
+        return since;
     }
 
-    pub fn endTarget(t: *Trace, e: *const Engine, ns: u64) void {
-        t.result.verify_ns += ns;
-        const before = t.usage orelse return;
-        const after = host.Usage.read() orelse return;
-        t.result.target.add(ns, e.weights.read_bytes + e.cache.spill_read != t.read_bytes, before, after);
+    pub fn end(t: *Trace, e: *Engine, comptime part: Profile.Part, since: Io.Timestamp) Io.Duration {
+        const now = Io.Timestamp.now(e.pool.io, .awake);
+        const elapsed = since.durationTo(now);
+        const ns: u64 = @intCast(elapsed.toNanoseconds());
+        if (e.timer) |*timer| {
+            timer.lap(.setup, now, e.weights.wait_ns.?);
+            e.timer = null;
+        }
+        switch (part) {
+            .target => {
+                t.result.verify_ns += ns;
+                const before = t.usage orelse return elapsed;
+                const after = host.Usage.read() orelse return elapsed;
+                t.result.target.add(ns, e.weights.read_bytes + e.cache.spill_read != t.read_bytes, before, after);
+            },
+            .draft => t.result.draft_ns += ns,
+            .record => t.result.record_ns += ns,
+        }
+        return elapsed;
     }
 
     pub fn draw(t: *Trace, e: *Engine, id: u32, piece: ?Str) void {
@@ -363,6 +399,7 @@ pub const Trace = struct {
     pub fn finish(t: *Trace, e: *Engine, dump: ?[]f32, passes: usize, accepted: usize, proposed: usize) !void {
         const s = t.result;
         s.decode.finish(e, t.start_time);
+        if (s.profile) |*p| p.loop_ns = s.decode.ns - s.verify_ns - s.draft_ns - s.record_ns;
         s.lock_peak = e.weights.locks.peak;
         s.lock_reason = e.weights.locks.reason;
         s.decode.passes = passes;
@@ -538,7 +575,9 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
         if (job.workers != 0) try w.print(Tuner.verify_row, .{ n, @tagName(job.mode), job.isa(false), job.workers, job.rows, job.dot.bytes() });
     }
     if (base) |old| {
-        if (r.executable != null and r.executable == old.executable)
+        if (r.settings.profile != old.settings.profile)
+            try w.writeAll("Only the replay is profiled. Deltas include timing overhead.\n")
+        else if (r.executable != null and r.executable == old.executable)
             try w.writeAll("Same binary. Deltas measure run-to-run variation.\n");
         if (r.plan != old.plan)
             try w.print("Plan changed from {x}. Results include tuning changes.\n", .{old.plan orelse 0});
@@ -609,6 +648,74 @@ fn kernels(a: std.mem.Allocator, io: Io, r: *Report, base: ?Report, w: ?*Io.Writ
     r.kernels = results;
 }
 
+fn profileRow(w: *Io.Writer, name: Str, s: *const Session, target: u64, draft: u64, record: u64, bytes: usize) !void {
+    const ns = target + draft + record;
+    if (ns == 0) return;
+    const unit = number(s.decode.passes) * 1e6;
+    try w.print("{s:<18}{d:10.2}{d:10.2}{d:10.2}{d:10.2}{d:7.1}%", .{
+        name, number(target) / unit, number(draft) / unit, number(record) / unit, number(ns) / unit, 100 * number(ns) / number(s.decode.ns),
+    });
+    if (bytes != 0 and target != 0)
+        try w.print("{d:13.2}", .{number(bytes) * number(s.decode.passes) / number(target)});
+    try w.writeByte('\n');
+}
+
+fn showProfile(w: *Io.Writer, s: *const Session, p: *const Profile) !void {
+    const passes = s.decode.passes;
+    if (passes == 0) return;
+    try w.writeAll("Decode profile   ms per target pass");
+    if (s.draft != 0) try w.print("   {d}/{d} at width {d}", .{ p.full_passes, passes, s.draft });
+    if (s.decode.storage()) try w.writeAll("   includes I/O or paging");
+    try w.writeAll("\nstage                 target     draft    record     total   share  target GB/s\n");
+    // Count each packed target matrix once per pass, regardless of width.
+    const payload = comptime blk: {
+        var bytes = std.enums.EnumFieldStruct(Profile.Stage, usize, 0){};
+        for (L.parts) |part| switch (part.kind) {
+            .query, .key, .value, .gate => bytes.qkv += part.len,
+            .output => bytes.out += part.len,
+            .swish, .up => bytes.ffn += part.len,
+            .down => bytes.down += part.len,
+            .head => bytes.head += part.len,
+            .embed, .norm, .final => {},
+        };
+        break :blk bytes;
+    };
+    const labels = std.enums.EnumFieldStruct(Profile.Stage, Str, null){
+        .embed = "Embed + RoPE",
+        .norm = "Norm + residual",
+        .quant = "Quantize",
+        .qkv = "QKV + gate",
+        .local = "Local attn + KV",
+        .global = "Global attn + KV",
+        .out = "Attention out",
+        .ffn = "Gate/up + SwiGLU",
+        .down = "Down",
+        .features = "Features",
+        .conv_proj = "Conv projection",
+        .conv = "Convolution",
+        .transition = "Transition",
+        .head = "Vocab + rank",
+        .rerank = "Rerank",
+        .setup = "Pass setup/exit",
+        .wait = "Weight wait",
+    };
+    inline for (std.enums.values(Profile.Stage)) |stage| {
+        const key = @tagName(stage);
+        try profileRow(w, @field(labels, key), s, @field(p.target, key), @field(p.draft, key), @field(p.record, key), @field(payload, key));
+    }
+    const unit = number(passes) * 1e6;
+    try w.print("{s:<48}{d:10.2}{d:7.1}%\n", .{ "Draw + loop", number(p.loop_ns) / unit, 100 * number(p.loop_ns) / number(s.decode.ns) });
+    try w.print("{s:<18}{d:10.2}{d:10.2}{d:10.2}{d:10.2}  100.0%\n", .{
+        "Total", number(s.verify_ns) / unit, number(s.draft_ns) / unit, number(s.record_ns) / unit, number(s.decode.ns) / unit,
+    });
+    try w.writeAll("Target GB/s uses packed weights. Stage times exclude explicit weight waits.\n");
+    const budget = 1e3 / 20 * number(s.ids.len - 1) / number(passes);
+    const gap = number(s.decode.ns) / unit - budget;
+    try w.print("20 tok/s at this acceptance   {d:.2} ms/pass budget   {d:.2} ms/pass {s}\n", .{
+        budget, @abs(gap), if (gap > 0) "to save" else "to spare",
+    });
+}
+
 fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
     const draws = s.ids.len - 1;
     const rate = number(draws) * 1e9 / number(s.decode.ns);
@@ -636,10 +743,11 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
             number(draws) / passes,     number(s.decode.ns) / unit, number(s.draft_ns) / unit,
             number(s.record_ns) / unit, number(s.verify_ns) / unit,
         });
-        try w.print("Head per pass   {d:.2} ms draft   {d:.2} ms target\n", .{
+        if (s.profile == null) try w.print("Head per pass   {d:.2} ms draft   {d:.2} ms target\n", .{
             number(s.draft_head_ns) / unit, number(s.target_head_ns) / unit,
         });
     }
+    if (s.profile) |*p| try showProfile(w, &s, p);
     try s.target.show(w);
     if (s.lock_ns != 0 or s.lock_reason != null or s.lock_peak != 0) {
         try w.print("Locked MiB at decode start/end   target {d}/{d}   draft {d}/{d}   setup {d:.1} ms\n", .{
@@ -720,6 +828,7 @@ fn chat(a: std.mem.Allocator, io: Io, r: *Report, model: Str, base: ?Report, w: 
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         row.* = s.session(i);
+        if (s.profile) row.profile = .{};
         const draft = if (row.draft == 0) null else &assistant.?;
         var trace = Trace{ .result = row, .ids = try a.alloc(u32, s.count), .check = check, .logits = reference };
         try generate(arena.allocator(), io, file, head, .{
@@ -759,7 +868,9 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !
     const h = host.Host.probe(io);
     const machine = h.fingerprint();
     const base = if (b.compare) |path| try Report.load(a, io, path, machine) else null;
-    const settings = if (base) |old| old.settings else b.settings;
+    var settings = if (base) |old| old.settings else b.settings;
+    settings.profile = settings.profile or b.settings.profile;
+    if (settings.profile and settings.mode == .micro) return error.ModelOption;
     if (b.settings.mode == .check and settings.mode != .check) return error.ExpectedCheckReport;
     var report = Report{ .version = 1, .host_id = machine, .settings = settings, .verify = comptime &Schedule.verification(tune) };
     var file = if (b.save) |path| try newReport(.cwd(), io, path) else null;
@@ -800,6 +911,9 @@ test "bench is offline by default and separates chat from kernel options" {
     try std.testing.expectError(error.ConflictingSamplingOptions, parse(a, &.{ "chat", "--seed", "42", "--greedy" }));
     try std.testing.expectError(error.ConflictingSamplingOptions, parse(a, &.{ "check", "--greedy", "--seed", "7" }));
     try std.testing.expectError(error.ModelOption, parse(a, &.{"--greedy"}));
+    try std.testing.expectError(error.ModelOption, parse(a, &.{ "verify4", "--profile" }));
+    try std.testing.expect((try parse(a, &.{ "--compare", "chat.json", "--profile" })).settings.profile);
+    try std.testing.expect((try parse(a, &.{ "check", "--profile" })).settings.profile);
     try std.testing.expectError(error.InvalidCase, parse(a, &.{"pp512"}));
     try std.testing.expectError(error.InvalidCase, parse(a, &.{ "chat", "gate" }));
     try std.testing.expectError(error.InvalidLookup, parse(a, &.{ "chat", "--lookup", "1" }));
@@ -861,6 +975,21 @@ test "target passes count measured work once, even when streaming and paging ove
     try std.testing.expectEqual(4, t.reads.faults);
 }
 
+test "profile budget excludes the prompt draw and uses actual passes" {
+    var buf: [2048]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var s = Session{ .lookup = null, .draft = 4, .ids = &.{1} };
+    const p = Profile{ .full_passes = 1, .target = .{ .ffn = 300_000_000 } };
+    try showProfile(&w, &s, &p);
+    try std.testing.expectEqual(0, w.buffered().len);
+    s.ids = &.{ 1, 2, 3, 4, 5, 6 };
+    s.verify_ns = p.target.ffn;
+    s.decode = .{ .ns = s.verify_ns, .passes = 2 };
+    try showProfile(&w, &s, &p);
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "1/2 at width 4") != null);
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "125.00 ms/pass budget   25.00 ms/pass to save") != null);
+}
+
 test "bench compares decisions including stop and pools by elapsed time" {
     var b = Session{ .ids = &.{ 4, 2, 1 }, .lookup = null, .decode = .{ .ns = 1_000_000_000 } };
     const a = b;
@@ -911,13 +1040,14 @@ test "save a draft baseline across buffer boundaries without overwriting a repor
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const b = try parse(a, &.{ "chat", "--greedy", "--draft", "4", "-n", "128", "--save", "full.json" });
+    const b = try parse(a, &.{ "chat", "--greedy", "--draft", "4", "-n", "128", "--profile", "--save", "full.json" });
     const path = b.save.?;
     const ids: [128]u32 = @splat(19627);
     var session = b.settings.session(0);
     session.ids = &ids;
     session.prompt.ns = 1;
     session.decode.ns = 2;
+    session.profile = .{ .draft = .{ .head = 1 }, .target = .{ .ffn = 1 } };
     const r = Report{ .version = 1, .host_id = 42, .settings = b.settings, .sessions = &.{session} };
     var f = try newReport(dir.dir, io, path);
     defer f.deinit(io);

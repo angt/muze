@@ -294,9 +294,9 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
                 if (e.pos > ids.len) {
                     e.pos -= available - (i + 1);
                     if (draft) |d| {
-                        const start = if (trace != null) Io.Timestamp.now(io, .awake) else undefined;
+                        const start = if (trace) |b| b.begin(&e, .record, i + 1) else undefined;
                         d.record(&e, i + 1);
-                        if (trace) |b| b.result.record_ns += @intCast(start.untilNow(io, .awake).toNanoseconds());
+                        if (trace) |b| _ = b.end(&e, .record, start);
                     }
                 }
                 block[0] = id;
@@ -313,19 +313,16 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
             1;
         if (available == 1 and left > 1 and draft != null) {
             available = @min(o.width, left);
-            const start = if (trace != null) Io.Timestamp.now(io, .awake) else undefined;
-            if (trace) |b| e.head_ns = &b.result.draft_head_ns;
+            const start = if (trace) |b| b.begin(&e, .draft, available) else undefined;
             try draft.?.propose(&e, block[0..available], n);
-            if (trace) |b| b.result.draft_ns += @intCast(start.untilNow(io, .awake).toNanoseconds());
+            if (trace) |b| _ = b.end(&e, .draft, start);
         }
         proposed += available - 1;
         passes += 1;
-        if (trace) |b| b.beginTarget(&e);
-        const start = if (auto or trace != null) Io.Timestamp.now(io, .awake) else undefined;
+        const start = if (trace) |b| b.begin(&e, .target, available) else if (auto) Io.Timestamp.now(io, .awake) else undefined;
         try e.forward(block[0..available], .{ .rank = available });
         if (auto or trace != null) {
-            const elapsed = start.untilNow(io, .awake);
-            if (trace) |b| b.endTarget(&e, @intCast(elapsed.toNanoseconds()));
+            const elapsed = if (trace) |b| b.end(&e, .target, start) else start.untilNow(io, .awake);
             if (auto) timing.record(e.weights.mapped, available, elapsed.toMicroseconds());
         }
     }

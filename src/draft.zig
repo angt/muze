@@ -230,6 +230,7 @@ fn linear(e: *E, weights: []const B, x: []E.State, y: anytype, n: usize) void {
 
 fn quantize(e: *E, x: anytype, n: usize) void {
     for (e.block.inputs[0..n], x[0..n]) |*input, *row| input.quantize(row);
+    e.lap(.quant);
 }
 
 fn job(e: *E, comptime kind: L.Kind, matrix: anytype, y: anytype, n: usize) Pool.Job {
@@ -255,6 +256,7 @@ fn keys(d: *Draft, e: *E, l: usize, rope: []const A.Rope, query: bool) void {
         job(e, .query, &c.q, e.block.q, n),
     };
     e.pool.runMany(jobs[0..if (query) @as(usize, 3) else 2]);
+    e.lap(.qkv);
     for (rope, 0..) |*r, b| {
         for (0..8) |i| {
             const k = d.key_buf[b][i * 128 ..][0..128];
@@ -273,16 +275,20 @@ pub fn record(d: *Draft, e: *E, n: usize) void {
         e.use(len);
         for (&d.data.fc, 0..) |*matrix, i| {
             for (e.block.inputs[0..len], e.features[off..][0..len]) |*input, *feature| input.quantize(&feature[i]);
+            e.lap(.quant);
             e.pool.run(job(e, .query, matrix, if (i == 0) e.block.temp else e.block.x, len));
             if (i != 0) {
                 for (flat(e.block.temp[0..len]), flat(e.block.x[0..len])) |*sum, value| sum.* += value;
             }
+            e.lap(.features);
         }
         for (e.block.temp[0..len]) |*x| norm(x, &d.data.shared.hidden_norm);
+        e.lap(.norm);
         quantize(e, e.block.temp, len);
         for (0..5) |l| {
             d.keys(e, l, e.block.rope[off..][0..len], false);
             for (0..len) |b| d.history[l * window + (d.count + b) % window] = .{ .k = d.key_buf[b], .v = d.values[b] };
+            e.lap(.local);
         }
         d.count += len;
     }
@@ -306,13 +312,17 @@ fn prepare(d: *Draft, e: *E, conv: *const Conv, n: usize) void {
         e.block.temp[b] = e.block.x[b];
         norm(&e.block.temp[b], &conv.norm);
     }
+    e.lap(.norm);
     linear(e, &conv.projection, e.block.temp, d.kernel, n);
+    e.lap(.conv_proj);
     d.convolve(conv, e.block.temp[0..n], 0);
+    e.lap(.conv);
 }
 
 fn finish(d: *Draft, e: *E, conv: *const Conv, n: usize) void {
     d.convolve(conv, e.block.temp[0..n], 1);
     for (flat(e.block.x[0..n]), flat(e.block.temp[0..n])) |*x, v| x.* += v;
+    e.lap(.conv);
 }
 
 const Query = struct {
@@ -343,8 +353,10 @@ fn attention(d: *Draft, e: *E, l: usize, n: usize) void {
     quantize(e, e.block.temp, n);
     d.keys(e, l, e.block.rope[0..n], true);
     Pool.tokens(&e.pool, n, Query{ .d = d, .e = e, .l = l, .n = n }, Query.run);
+    e.lap(.local);
     quantize(e, e.block.q, n);
     e.pool.run(job(e, .output, &d.data.layers[l].o, e.block.temp, n));
+    e.lap(.out);
     d.finish(e, &layer.attn, n);
 }
 
@@ -369,6 +381,7 @@ pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {
     try e.weights.embed(201818, &e.block.x[1]);
     for (e.block.x[2..n]) |*x| x.* = e.block.x[1];
     for (e.block.rope[0..n], d.count..) |*r, position| r.* = A.Rope.init(position);
+    e.lap(.embed);
     for (0..5) |l| {
         const c = &d.data.layers[l];
         d.attention(e, l, n);
@@ -379,22 +392,28 @@ pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {
         const up = job(e, .up, &c.up, e.block.up, n);
         gate.up = &up;
         e.pool.run(gate);
+        e.lap(.ffn);
         quantize(e, e.block.swish, n);
         e.pool.run(job(e, .down, &c.down, e.block.temp, n));
+        e.lap(.down);
         d.finish(e, conv, n);
     }
     try e.weights.start(L.last + 1, true);
     defer e.weights.stop();
+    e.lap(.setup);
     for (e.block.x[1..n], 0..) |*x, b| {
         norm(x, &d.data.shared.norm);
         e.block.inputs[b].quantize(x);
     }
+    e.lap(.norm);
     linear(e, &d.data.shared.projection, e.block.x[1..], d.projected, n - 1);
+    e.lap(.transition);
     try e.vocabulary(n - 1, 16);
     for (1..n) |i| {
         const top = try e.takeRow(n - 1, i - 1);
         ids[i] = d.select(e.sampler, emitted + i - 1, top.items[0..16], &d.projected[i - 1], ids[i - 1]);
     }
+    e.lap(.rerank);
 }
 
 test "DFlash stripes retain every nibble and FP16 pair across five feature slices" {
