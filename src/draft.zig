@@ -12,7 +12,8 @@ const Draft = @This();
 const h = L.h;
 const f = L.f;
 const q = L.q;
-const kv = 8 * 128;
+const kv_heads = 8;
+const kv = kv_heads * L.d;
 const rank = 256;
 const batch = 32;
 const groups = h / 16;
@@ -137,8 +138,32 @@ fn writePack(io: Io, raw: *const Raw, path: []const u8) !void {
     try tmp.replace(io);
 }
 
-const KV = [kv]f32;
-const Pair = struct { k: KV, v: KV };
+pub const KV = [kv]f32;
+const Pair = struct {
+    k: [L.d]f32,
+    v: [L.d]f32,
+
+    fn from(k: *const KV, v: *const KV, head: usize) Pair {
+        const off = head * L.d;
+        return .{ .k = k[off..][0..L.d].*, .v = v[off..][0..L.d].* };
+    }
+};
+
+// One contiguous ring per KV head. A query group streams only its own ring.
+pub const History = struct {
+    items: []Pair,
+
+    pub fn init(a: std.mem.Allocator, slots: usize) !History {
+        return .{ .items = try a.alloc(Pair, kv_heads * slots) };
+    }
+
+    pub fn put(r: History, pos: usize, k: *const KV, v: *const KV) void {
+        const window = r.items.len / kv_heads;
+        const slot = pos % window;
+        for (0..kv_heads) |i| r.items[i * window + slot] = Pair.from(k, v, i);
+    }
+};
+
 const Dynamic = [2][2][groups]f32;
 map: Io.File.MemoryMap,
 data: *const Packed,
@@ -175,7 +200,7 @@ pub fn dense(d: *const Draft) [2][]const u8 {
 
 pub fn reset(d: *Draft, a: std.mem.Allocator, capacity: usize) !usize {
     d.count = 0;
-    d.history = try a.alloc(Pair, 5 * @min(capacity, L.window));
+    d.history = (try History.init(a, 5 * @min(capacity, L.window))).items;
     return @sizeOf(Packed) + std.mem.sliceAsBytes(d.history).len;
 }
 
@@ -197,7 +222,14 @@ fn round(v: V) V {
 
 // The dynamic convolutions and transition projection stay in BF16.
 fn multiply(j: *const Pool.Job, tile: usize) void {
-    const n = j.out.len / j.stride;
+    // Specialize short blocks so the per-token accumulators stay in registers.
+    switch (j.out.len / j.stride) {
+        inline 1...7 => |n| multiplyRows(j, tile, n),
+        else => |n| multiplyRows(j, tile, n),
+    }
+}
+
+inline fn multiplyRows(j: *const Pool.Job, tile: usize, n: usize) void {
     const data = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(j.data)));
     for (tile * 8..tile * 8 + 8) |r| {
         var sums: [16]V = undefined;
@@ -212,13 +244,13 @@ fn multiply(j: *const Pool.Job, tile: usize) void {
     }
 }
 
-fn linear(e: *E, weights: []const B, x: []E.State, y: anytype, n: usize) void {
+pub fn linear(pool: *Pool, weights: []const B, x: []E.State, y: anytype, n: usize) void {
     const input = flat(x[0..n]);
     for (0..input.len / 16) |i| {
         const v = input[i * 16 ..][0..16];
         v.* = round(v.*);
     }
-    e.pool.run(.{
+    pool.run(.{
         .vectors = input,
         .data = std.mem.sliceAsBytes(weights),
         .out = flat(y[0..n]),
@@ -258,17 +290,21 @@ fn keys(d: *Draft, e: *E, l: usize, rope: []const A.Rope, query: bool) void {
     e.pool.runMany(jobs[0..if (query) @as(usize, 3) else 2]);
     e.lap(.qkv);
     for (rope, 0..) |*r, b| {
-        for (0..8) |i| {
-            const k = d.key_buf[b][i * 128 ..][0..128];
+        for (0..kv_heads) |i| {
+            const k = d.key_buf[b][i * L.d ..][0..L.d];
             norm(k, &d.data.shared.layers[l].k_norm);
             r.apply(k);
         }
     }
 }
 
+fn layerHistory(d: *Draft, l: usize) History {
+    const n = d.history.len / 5;
+    return .{ .items = d.history[l * n ..][0..n] };
+}
+
 pub fn record(d: *Draft, e: *E, n: usize) void {
     std.debug.assert(e.pos == d.count + n);
-    const window = d.history.len / 5;
     var off: usize = 0;
     while (off < n) : (off += batch) {
         const len = @min(n - off, batch);
@@ -287,7 +323,8 @@ pub fn record(d: *Draft, e: *E, n: usize) void {
         quantize(e, e.block.temp, len);
         for (0..5) |l| {
             d.keys(e, l, e.block.rope[off..][0..len], false);
-            for (0..len) |b| d.history[l * window + (d.count + b) % window] = .{ .k = d.key_buf[b], .v = d.values[b] };
+            const history = d.layerHistory(l);
+            for (0..len) |b| history.put(d.count + b, &d.key_buf[b], &d.values[b]);
             e.lap(.local);
         }
         d.count += len;
@@ -313,7 +350,7 @@ fn prepare(d: *Draft, e: *E, conv: *const Conv, n: usize) void {
         norm(&e.block.temp[b], &conv.norm);
     }
     e.lap(.norm);
-    linear(e, &conv.projection, e.block.temp, d.kernel, n);
+    linear(&e.pool, &conv.projection, e.block.temp, d.kernel, n);
     e.lap(.conv_proj);
     d.convolve(conv, e.block.temp[0..n], 0);
     e.lap(.conv);
@@ -325,25 +362,45 @@ fn finish(d: *Draft, e: *E, conv: *const Conv, n: usize) void {
     e.lap(.conv);
 }
 
-const Query = struct {
-    d: *Draft,
-    e: *E,
-    l: usize,
-    n: usize,
+pub const Sweep = struct {
+    q: []A.Query,
+    rope: []const A.Rope,
+    weights: *const [L.d]u16,
+    history: History,
+    pos: usize,
+    keys: []const KV,
+    values: []const KV,
 
-    fn run(t: Query, b: usize) void {
-        const d = t.d;
-        const window = d.history.len / 5;
-        const query = &t.e.block.q[b];
-        for (0..32) |i| {
-            const head = query[i * 128 ..][0..128];
-            norm(head, &d.data.shared.layers[t.l].q_norm);
-            t.e.block.rope[b].apply(head);
+    pub fn run(t: *const Sweep, pool: *Pool) void {
+        // Small widths still have eight independent head groups per token.
+        const parallel = t.q.len >= 8 or t.pos + t.q.len >= 32;
+        Pool.tokens(if (parallel) pool else null, t.q.len * kv_heads, t, group);
+    }
+
+    fn group(t: *const Sweep, index: usize) void {
+        const b = index / kv_heads;
+        const g = index % kv_heads;
+        const width = q / kv_heads;
+        const query = t.q[b][g * width ..][0..width];
+        for (0..width / L.d) |i| {
+            const head = query[i * L.d ..][0..L.d];
+            norm(head, t.weights);
+            t.rope[b].apply(head);
         }
-        var state: A.Attention = .{};
-        for (d.count + b + 1 -| window..d.count) |i| state.add(query, &d.history[t.l * window + i % window]);
-        for (0..t.n) |i| state.add(query, &Pair{ .k = d.key_buf[i], .v = d.values[i] });
-        for (query, &state.result, 0..) |*v, val, i| v.* = val / state.mass[i / 128];
+
+        // History is windowed. Every token sees the entire current draft block.
+        var state: A.Heads(width / L.d) = .{};
+        const window = t.history.items.len / kv_heads;
+        const ring = t.history.items[g * window ..][0..window];
+        const start = t.pos + b + 1 -| window;
+        var slot = start % window;
+        for (start..t.pos) |_| {
+            state.add(query, &ring[slot]);
+            slot += 1;
+            if (slot == window) slot = 0;
+        }
+        for (t.keys, t.values) |*k, *v| state.add(query, &Pair.from(k, v, g));
+        for (query, &state.result, 0..) |*v, val, i| v.* = val / state.mass[i / L.d];
     }
 };
 
@@ -352,7 +409,16 @@ fn attention(d: *Draft, e: *E, l: usize, n: usize) void {
     d.prepare(e, &layer.attn, n);
     quantize(e, e.block.temp, n);
     d.keys(e, l, e.block.rope[0..n], true);
-    Pool.tokens(&e.pool, n, Query{ .d = d, .e = e, .l = l, .n = n }, Query.run);
+    const sweep: Sweep = .{
+        .q = e.block.q[0..n],
+        .rope = e.block.rope[0..n],
+        .weights = &layer.q_norm,
+        .history = d.layerHistory(l),
+        .pos = d.count,
+        .keys = d.key_buf[0..n],
+        .values = d.values[0..n],
+    };
+    sweep.run(&e.pool);
     e.lap(.local);
     quantize(e, e.block.q, n);
     e.pool.run(job(e, .output, &d.data.layers[l].o, e.block.temp, n));
@@ -406,7 +472,7 @@ pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {
         e.block.inputs[b].quantize(x);
     }
     e.lap(.norm);
-    linear(e, &d.data.shared.projection, e.block.x[1..], d.projected, n - 1);
+    linear(&e.pool, &d.data.shared.projection, e.block.x[1..], d.projected, n - 1);
     e.lap(.transition);
     try e.vocabulary(n - 1, 16);
     for (1..n) |i| {
@@ -452,5 +518,100 @@ test "DFlash stripes retain every nibble and FP16 pair across five feature slice
                 }
             }
         }
+    }
+}
+
+test "grouped draft attention matches full heads before and after the ring wraps" {
+    const Full = struct { k: KV, v: KV };
+    const window = 23;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const history = try History.init(a, window);
+    const rows = try a.alloc(Full, window * 2 + 5);
+    const input = try a.alloc(A.Query, 16);
+    const got = try a.alloc(A.Query, 16);
+    const keys_in = try a.alloc(KV, 16);
+    const values = try a.alloc(KV, 16);
+    var rope: [16]A.Rope = undefined;
+    var weights: [L.d]u16 = undefined;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+    for (&weights) |*w| w.* = le(@as(u16, 0x3f00) + rng.int(u8));
+    for (rows) |*row| {
+        for (&row.k, &row.v) |*k, *v| {
+            k.* = rng.float(f32) - 0.5;
+            v.* = rng.float(f32) - 0.5;
+        }
+    }
+    for (flat(input)) |*v| v.* = rng.float(f32) - 0.5;
+    for (flat(keys_in), flat(values)) |*k, *v| {
+        k.* = rng.float(f32) - 0.5;
+        v.* = rng.float(f32) - 0.5;
+    }
+
+    var pool: Pool = .{ .io = std.testing.io };
+    try pool.start(&.{ 65535, 65535, 65535 });
+    defer pool.stop();
+    var saved: usize = 0;
+    for ([_]usize{ 0, 7, window, rows.len }) |pos| {
+        while (saved < pos) : (saved += 1) history.put(saved, &rows[saved].k, &rows[saved].v);
+        for (&rope, pos..) |*r, i| r.* = A.Rope.init(i);
+        for (2..17) |n| {
+            @memcpy(got[0..n], input[0..n]);
+            const sweep: Sweep = .{
+                .q = got[0..n],
+                .rope = rope[0..n],
+                .weights = &weights,
+                .history = history,
+                .pos = pos,
+                .keys = keys_in[0..n],
+                .values = values[0..n],
+            };
+            sweep.run(&pool);
+            for (0..n) |b| {
+                var query = input[b];
+                for (0..32) |i| {
+                    const head = query[i * L.d ..][0..L.d];
+                    norm(head, &weights);
+                    rope[b].apply(head);
+                }
+                var state: A.Attention = .{};
+                for (rows[pos + b + 1 -| window..pos]) |*row| state.add(&query, row);
+                for (0..n) |i| state.add(&query, &Full{ .k = keys_in[i], .v = values[i] });
+                for (&query, &state.result, 0..) |*v, val, i| v.* = val / state.mass[i / L.d];
+                try std.testing.expectEqualSlices(u8, std.mem.asBytes(&query), std.mem.asBytes(&got[b]));
+            }
+        }
+    }
+}
+
+test "draft linear projections preserve ordered BF16 products at every width" {
+    const a = std.testing.allocator;
+    const input = try a.alloc(E.State, 16);
+    defer a.free(input);
+    const weights = try a.alloc(B, 8);
+    defer a.free(weights);
+    var rng = std.Random.DefaultPrng.init(1234);
+    for (flat(input)) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (weights) |*w| for (w) |*v| {
+        v.* = le(@as(u16, 0x3f00) + rng.random().int(u8));
+    };
+    var pool: Pool = .{ .io = std.testing.io };
+    var out: [16][8]f32 = undefined;
+    var want: [16][8]f32 = undefined;
+    for (input, &want) |*x, *row| {
+        for (row, weights) |*v, *w| {
+            var sum: V = @splat(0);
+            for (0..h / 16) |i| {
+                const off = i * 16;
+                sum = @mulAdd(V, wide(w[off..][0..16].*), round(x[off..][0..16].*), sum);
+            }
+            v.* = @reduce(.Add, sum);
+        }
+    }
+    for (1..17) |n| {
+        linear(&pool, weights, input, &out, n);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..n]), std.mem.sliceAsBytes(out[0..n]));
     }
 }

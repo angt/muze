@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const L = @import("layout.zig");
 const tune = @import("tune");
+const Draft = @import("draft.zig");
 const Engine = @import("engine.zig");
 const Pool = @import("pool.zig");
 const A = @import("attention.zig");
@@ -41,6 +42,9 @@ pub const Case = enum {
     verify12,
     verify16,
     draft_head,
+    draft_local256,
+    draft_local,
+    draft_conv,
 };
 
 pool: *Pool,
@@ -208,6 +212,37 @@ fn attention(comptime T: type, count: usize, n: usize, m: *Micro, name: Case, ti
     return m.measure(name, n, times, &task);
 }
 
+const DraftConv = struct {
+    const rows = 4 * (L.h / 16);
+    pool: *Pool,
+    weights: []const [L.h]u16,
+    input: []Engine.State,
+    out: [][rows]f32,
+
+    fn run(t: DraftConv) !void {
+        Draft.linear(t.pool, t.weights, t.input, t.out, t.input.len);
+    }
+
+    fn digest(t: DraftConv) !u64 {
+        return digestValues(Engine.flat(t.out));
+    }
+};
+
+const DraftAttention = struct {
+    pool: *Pool,
+    input: []const A.Query,
+    sweep: Draft.Sweep,
+
+    fn run(t: *DraftAttention) !void {
+        @memcpy(t.sweep.q, t.input);
+        t.sweep.run(t.pool);
+    }
+
+    fn digest(t: *const DraftAttention) !u64 {
+        return digestValues(Engine.flat(t.sweep.q));
+    }
+};
+
 // Synthesize finite, signed weights in the actual file layout.
 fn matrix(m: *Micro, comptime id: usize, rows: usize, x: []const q4.Input, out: []f32) !Pool.Job {
     const s = L.parts[id];
@@ -275,7 +310,7 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
     const batch = switch (name) {
         .pair, .local_pair, .global_pair => 2,
         .draft_head => 3, // --draft 4 proposes three tokens
-        .verify4 => 4,
+        .verify4, .draft_local256, .draft_local, .draft_conv => 4,
         .verify5 => 5,
         .verify6 => 6,
         .verify7 => 7,
@@ -318,6 +353,52 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
             floats(m.random, Engine.flat(src));
             m.bytes = std.mem.sliceAsBytes(src).len;
             return m.measure(name, 1, times, Quant{ .src = src, .dst = try a.alloc(q4.Input, src.len) });
+        },
+        .draft_conv => {
+            const weights = try a.alloc([L.h]u16, DraftConv.rows);
+            for (weights) |*w| for (w) |*v| {
+                v.* = std.mem.nativeToLittle(u16, 0x3f00 + @as(u16, m.random.int(u8)));
+            };
+            const input = try a.alloc(Engine.State, batch);
+            floats(m.random, Engine.flat(input));
+            m.bytes = std.mem.sliceAsBytes(weights).len;
+            return m.measure(name, batch, times, DraftConv{
+                .pool = pool,
+                .input = input,
+                .weights = weights,
+                .out = try a.alloc([DraftConv.rows]f32, batch),
+            });
+        },
+        .draft_local256, .draft_local => {
+            const pos = if (name == .draft_local256) @as(usize, 256) else L.window;
+            const history = try Draft.History.init(a, L.window);
+            const input = try a.alloc(A.Query, batch);
+            const keys = try a.alloc(Draft.KV, batch);
+            const values = try a.alloc(Draft.KV, batch);
+            const rope = try a.alloc(A.Rope, batch);
+            const weights: [128]u16 = @splat(std.mem.nativeToLittle(u16, 0x3f80));
+            for (0..pos) |i| {
+                var k: Draft.KV = undefined;
+                var v: Draft.KV = undefined;
+                floats(m.random, &k);
+                floats(m.random, &v);
+                history.put(i, &k, &v);
+            }
+            floats(m.random, Engine.flat(input));
+            floats(m.random, Engine.flat(keys));
+            floats(m.random, Engine.flat(values));
+            for (rope, pos..) |*r, i| r.* = A.Rope.init(i);
+            var task = DraftAttention{ .pool = pool, .input = input, .sweep = .{
+                .q = try a.alloc(A.Query, batch),
+                .rope = rope,
+                .weights = &weights,
+                .history = history,
+                .pos = pos,
+                .keys = keys,
+                .values = values,
+            } };
+            m.bytes = (pos + batch) * 2 * @sizeOf(Draft.KV);
+            return m.measure(name, batch, times, &task);
         },
         .local256 => return attention(A.Local, 256, batch, &m, name, times),
         .global256 => return attention(A.Global, 256, batch, &m, name, times),

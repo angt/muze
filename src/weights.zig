@@ -13,6 +13,7 @@ const Weights = @This();
 const begin = L.parts[1].start;
 const head = L.parts[L.last + 1];
 const output = L.parts[L.base(0) + 5];
+const down = L.parts[L.base(0) + 8];
 pub const scan_bytes = head.end() - begin;
 const slab = tune.slab;
 const Slot = struct {
@@ -31,12 +32,14 @@ draft: bool = false,
 hot_head: bool = false,
 cold: usize = 1,
 outputs: usize = 0,
+downs: usize = 0,
 mapped: usize = 0,
 low: usize = 0,
 automatic: ?struct { allocator: std.mem.Allocator, fixed: usize } = null,
 locks: Locks = .{},
 assistant: [2][]const u8 = @splat(&.{}),
 restore: usize = 0,
+evicted: bool = false,
 passes: usize = 0,
 page_ins: usize = 0,
 target_end: ?usize = null,
@@ -72,12 +75,17 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, bud
 }
 
 fn split(w: *Weights, budget: usize) void {
-    // Near capacity, streaming only the vocabulary leaves the disk idle
-    // until the very end. Spread reads over standalone attention outputs.
-    // Q/K/V/gate and both SwiGLU projections keep their fused hot paths.
+    // Spread reads over attention outputs and, for larger draft shortfalls,
+    // down projections. Both are standalone, so QKV and SwiGLU stay fused.
     const gap = scan_bytes -| budget;
-    w.outputs = if (gap <= head.len + L.layers * output.len)
-        @min(L.layers, std.math.divCeil(usize, gap, output.len) catch unreachable)
+    const excess = gap -| L.layers * output.len;
+    w.downs = if (w.draft and excess <= L.layers * down.len)
+        std.math.divCeil(usize, excess, down.len) catch unreachable
+    else
+        0;
+    const rest = gap - w.downs * down.len;
+    w.outputs = if (rest <= head.len + L.layers * output.len)
+        @min(L.layers, std.math.divCeil(usize, rest, output.len) catch unreachable)
     else
         0;
     w.hot_head = (w.draft or w.outputs != 0) and budget >= head.len and gap != 0;
@@ -87,7 +95,7 @@ fn split(w: *Weights, budget: usize) void {
     while (w.cold < L.parts.len) : (w.cold += 1) {
         const s = L.parts[w.cold];
         if (w.hot_head and s.kind == .head) break;
-        const bytes = s.end() - pos - if (w.streamOutput(w.cold)) s.len else 0;
+        const bytes = s.end() - pos - if (w.interleaved(w.cold)) s.len else 0;
         if (bytes > budget - w.mapped) break;
         w.mapped += bytes;
         pos = s.end();
@@ -99,20 +107,28 @@ fn split(w: *Weights, budget: usize) void {
         for (0..L.layers) |l| {
             const id = L.base(l) + 5;
             if (id >= w.cold) break;
-            if (!w.streamOutput(id)) w.mapped += output.len;
+            if (!w.interleaved(id)) w.mapped += output.len;
         }
     }
 }
 
-fn streamOutput(w: *const Weights, id: usize) bool {
-    if (w.outputs == 0 or L.parts[id].kind != .output) return false;
+fn interleaved(w: *const Weights, id: usize) bool {
+    if (w.outputs == 0) return false;
+    const count = switch (L.parts[id].kind) {
+        .output => w.outputs,
+        .down => w.downs,
+        else => return false,
+    };
     const layer = (id - 1) / 9;
-    return layer * w.outputs % L.layers < w.outputs;
+    if (!w.draft) return layer * count % L.layers < count;
+    // Keep previously streamed layers cold as the count grows.
+    comptime std.debug.assert(std.math.gcd(19, L.layers) == 1);
+    return layer * 19 % L.layers < count;
 }
 
 fn isMapped(w: *const Weights, id: usize) bool {
     if (id == L.last + 1 and w.hot_head) return true;
-    return id < w.cold and !w.streamOutput(id);
+    return id < w.cold and !w.interleaved(id);
 }
 
 // On Darwin leave the sequential target scan pageable. Only DFlash
@@ -124,13 +140,22 @@ pub fn useLocks(w: *const Weights) bool {
 
 pub fn beginDecode(w: *Weights, assistant: [2][]const u8) void {
     if (!w.useLocks()) return;
+    // Exclude the last prefill pass even if no pages are locked.
+    w.page_ins = host.pageIns();
     w.locks = Locks.init();
     if (w.locks.limit == 0) return;
     w.assistant = assistant;
     const plan = host.memory(w.io);
     const fixed = w.automatic.?.fixed;
     if (plan.budget >= scan_bytes + fixed + 2 * slab) w.recover(plan, fixed);
+    // Darwin wires the shared head and assistant at the expense of the
+    // pageable target. A speculative file-cache allowance cannot pay for it.
+    if (os == .macos and !w.canWire(plan, fixed)) return w.locks.stop("insufficient target headroom");
     w.balance(plan, true);
+}
+
+fn canWire(w: *const Weights, plan: host.Plan, fixed: usize) bool {
+    return plan.budget >= w.mapped +| fixed +| 2 * w.slots[0].bytes.len;
 }
 
 fn lockRanges(w: *const Weights, comptime shared_only: bool) Locks.Ranges {
@@ -195,6 +220,7 @@ fn missingBytes(w: *const Weights, recovering: bool) ?usize {
         for (0..layers) |l| {
             const id = L.base(l) + part;
             if (id >= w.cold) break;
+            if (!w.isMapped(id)) continue;
             const s = L.parts[id];
             const off = std.mem.alignForward(usize, s.start + (if (part == 1) 0 else s.len / 2), page);
             std.posix.mincore(@alignCast(w.mapping.?.memory.ptr + off), count * page, &status) catch return null;
@@ -246,7 +272,8 @@ fn adapt(w: *Weights) !void {
     const mapped = w.mapped;
     const can_grow = repeated <= mapped / 256;
     const pinned = os == .macos and w.locks.bytes != 0;
-    const check = pressure or (pinned and !can_grow) or
+    // Loading the assistant can evict target pages even without locks.
+    const check = pressure or (w.draft and !can_grow) or
         ((w.restore > mapped or w.locks.limit != 0) and w.passes % 16 == 4);
     if (!check and w.passes % 16 != 1 and repeated <= mapped / 8) return;
     const missing = w.missingBytes(check);
@@ -255,16 +282,21 @@ fn adapt(w: *Weights) !void {
     // Let the OS reclaim the shared head and draft for the rest of the session.
     if (pinned and (!can_grow or budget < mapped)) w.locks.stop("target paging");
     if (budget < mapped) {
-        if (w.cold == L.parts.len) try w.streaming(auto.allocator);
-        w.split(budget);
-        w.low = @min(w.low, w.mapped);
-        w.passes = 0;
+        try w.shrink(auto.allocator, budget);
         if (!pressure and w.locks.limit != 0) w.balance(host.includingLocked(w.io, w.locks.bytes), os != .macos);
     } else if (check and !pressure) {
         const plan = host.includingLocked(w.io, w.locks.bytes);
         if ((missing == 0 or w.cold <= 1) and can_grow) w.recover(plan, auto.fixed);
         w.balance(plan, os != .macos);
     }
+}
+
+fn shrink(w: *Weights, a: std.mem.Allocator, budget: usize) !void {
+    if (w.cold == L.parts.len) try w.streaming(a);
+    w.evicted = true;
+    w.split(budget);
+    w.low = @min(w.low, w.mapped);
+    w.passes = 0;
 }
 
 pub fn report(w: *const Weights, planned: usize, label: []const u8) void {
@@ -278,7 +310,9 @@ pub fn report(w: *const Weights, planned: usize, label: []const u8) void {
 // back just the sections we can protect against another eviction.
 fn recover(w: *Weights, plan: host.Plan, fixed: usize) void {
     if (w.restore <= w.mapped or plan.file_limit == 0) return;
-    if (!plan.fits(fixed, w.restore +| fixed +| 2 * slab)) {
+    const need = w.restore +| fixed +| 2 * slab;
+    // A quiet smaller scan does not validate the estimate that just failed.
+    if (!plan.fits(fixed, need) or (w.evicted and plan.budget < need)) {
         // Grow a prefix without reshuffling the interleaved outputs of
         // a near-fit scan on each small change in available memory.
         const target = w.locks.limit -| (w.assistant[0].len + w.assistant[1].len);
@@ -490,6 +524,38 @@ test "recover expands a prefix mapping to the full scan when the file limit allo
     for (shared[3..]) |range| try std.testing.expectEqual(0, range.len);
 }
 
+test "eviction invalidates an optimistic full scan until the real budget recovers" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "draft", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, head.end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = try init(arena.allocator(), io, file, 128, scan_bytes, true);
+    defer w.deinit();
+    if (w.mapping == null) return error.SkipZigTest;
+
+    const fixed = 1692 << 20;
+    const full = scan_bytes + fixed;
+    const need = full + 2 * slab;
+    var plan = host.Plan{ .available = full, .budget = full - 1, .file_limit = need };
+    try std.testing.expect(!w.canWire(plan, fixed));
+    plan.budget = full;
+    try std.testing.expect(w.canWire(plan, fixed));
+    try w.shrink(arena.allocator(), scan_bytes - (900 << 20));
+    const partial = w.mapped;
+    plan.budget = partial + fixed + 2 * slab - 1;
+    try std.testing.expect(!w.canWire(plan, fixed));
+    plan.budget = need - 1;
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(partial, w.mapped);
+    plan.budget = need;
+    w.recover(plan, fixed);
+    try std.testing.expectEqual(scan_bytes, w.mapped);
+}
+
 test "partial recovery needs both memory and lock allowance" {
     var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128, .draft = true };
     w.restore = scan_bytes;
@@ -568,6 +634,36 @@ test "near capacity spreads the shortfall over standalone outputs" {
         try std.testing.expect(streamed + w.mapped <= scan_bytes);
         try std.testing.expect(scan_bytes - streamed - w.mapped < L.parts.len * L.page);
     }
+}
+
+test "draft shortfalls keep the head and fused projections mapped" {
+    var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128, .draft = true };
+    const limit = L.layers * (output.len + down.len);
+    for (0..L.layers + 1) |n| {
+        const gap = L.layers * output.len + n * down.len;
+        w.split(scan_bytes - gap);
+        try std.testing.expectEqual(n, w.downs);
+        try std.testing.expectEqual(L.last + 1, w.cold);
+        try std.testing.expect(w.isMapped(L.last + 1));
+        var streamed: usize = 0;
+        for (1..L.parts.len) |id| {
+            if (w.isMapped(id)) continue;
+            const s = L.parts[id];
+            try std.testing.expect(s.kind == .output or s.kind == .down);
+            streamed += s.len;
+        }
+        try std.testing.expectEqual(gap, streamed);
+    }
+    for ([_]usize{ 10117, 11697, 10939, 11177, 11921 }) |mib| {
+        const budget = mib << 20;
+        w.split(budget);
+        try std.testing.expect(w.mapped <= budget and budget - w.mapped < output.len + L.page);
+        try std.testing.expect(w.downs != 0 and w.cold == L.last + 1);
+    }
+    w.split(scan_bytes - limit - 1);
+    try std.testing.expect(w.downs == 0 and w.outputs == 0 and w.hot_head);
+    w.split(scan_bytes);
+    try std.testing.expect(w.downs == 0 and w.cold == L.parts.len);
 }
 
 test "interleaved reads follow the same order as the layer loop" {

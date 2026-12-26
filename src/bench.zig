@@ -32,6 +32,8 @@ pub const usage = std.fmt.comptimePrint(
     \\    local_pair  global_pair  local_prompt  global_prompt
     \\  verify4  verify5  verify6  verify7  verify8  verify12  verify16   layer projections at each width
     \\  draft_head   full draft head for --draft 4
+    \\  draft_conv   one BF16 convolution projection for --draft 4
+    \\  draft_local256  draft_local   one draft attention layer at 256 and 2K, width 4
     \\
     \\Chat uses a local model. Run 'muze download' first.
     \\Use --lookup 0|2 to override auto lookup. Defaults to seed 42 and 16 tokens.

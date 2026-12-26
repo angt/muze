@@ -133,7 +133,7 @@ pub const Rope = struct {
 // Each query head has an independent online softmax in position order.
 pub const Attention = Heads(32);
 
-fn Heads(comptime heads: usize) type {
+pub fn Heads(comptime heads: usize) type {
     return struct {
         const Q = [heads * L.d]f32;
         result: Q = @splat(0),
