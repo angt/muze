@@ -370,7 +370,7 @@ fn select(d: *Draft, sampler: Sampler, position: usize, top: []const Sampler.Ent
     }
     if (sampler.seed == null) return std.sort.min(Sampler.Entry, &candidates, {}, Sampler.Entry.better).?.id;
     std.mem.sortUnstable(Sampler.Entry, &candidates, {}, Sampler.Entry.better);
-    return sampler.pick(position, &candidates).id;
+    return sampler.propose(position, &candidates).id;
 }
 
 pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {

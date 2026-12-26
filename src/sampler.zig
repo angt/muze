@@ -108,29 +108,70 @@ fn nucleus(list: []const Entry, weights: *[k]f64) usize {
     return list.len;
 }
 
-// Exponential race, equivalent to Gumbel-max. Give each (position, id)
-// its own draw. Proposals and verification share these draws, and a
-// rejected suffix consumes no random state. Only target picks are emitted.
+// The DFlash-2 selector already produces conditional logits at T=1.
+// Keep the full sorted shortlist, including its low-probability tail.
+fn draftWeights(list: []const Entry, weights: *[k]f64) usize {
+    const max: f64 = list[0].raw;
+    weights[0] = 1;
+    for (list[1..], 1..) |e, i| {
+        weights[i] = @exp(@as(f64, e.raw) - max);
+        if (weights[i] == 0) return i; // Underflow. All later weights are zero too.
+    }
+    return list.len;
+}
+
+pub fn propose(s: Sampler, pos: usize, list: []const Entry) Entry {
+    const seed = s.seed orelse return list[0];
+    var weights: [k]f64 = undefined;
+    const count = draftWeights(list, &weights);
+    return race(seed, pos, list[0..count], weights[0..count]);
+}
+
 pub fn pick(s: Sampler, pos: usize, list: []const Entry) Entry {
     const seed = s.seed orelse return list[0];
     var weights: [k]f64 = undefined;
     const count = nucleus(list, &weights);
-    if (count == 1) return list[0];
+    return race(seed, pos, list[0..count], weights[0..count]);
+}
+
+// Exponential race, equivalent to Gumbel-max. Give each (position, id)
+// its own draw. Proposals and verification share these draws, and a
+// rejected suffix consumes no random state. Only target picks are emitted.
+fn race(seed: u64, pos: usize, list: []const Entry, weights: []const f64) Entry {
+    if (list.len == 1) return list[0];
     var winner: usize = 0;
     var best = std.math.inf(f64);
-    for (list[0..count], 0..) |e, i| {
+    for (list, weights, 0..) |e, weight, i| {
         const key = @as(u64, pos) << 32 | e.id;
         var random = std.Random.SplitMix64.init(seed ^ key);
         const u = (@as(f64, @floatFromInt(random.next() >> 12)) + 0.5) * 0x1p-52;
         // -log(u) >= 1-u. Only possible winners need a log and division.
-        if (1 - u > best * weights[i]) continue;
-        const time = -@log(u) / weights[i];
+        if (1 - u > best * weight) continue;
+        const time = -@log(u) / weight;
         if (time < best) {
             best = time;
             winner = i;
         }
     }
     return list[winner];
+}
+
+test "DFlash-2 samples raw scores, including the tail, without changing target draws" {
+    const s: Sampler = .{ .seed = 42 };
+    const row = [_]Entry{ .{ .id = 5, .raw = 103 }, .{ .id = 9, .raw = 100 } };
+    var weights: [k]f64 = undefined;
+    try std.testing.expectEqual(2, draftWeights(&row, &weights));
+    try std.testing.expectApproxEqAbs(@exp(@as(f64, -3)), weights[1], 1e-14);
+    var tail: usize = 0;
+    for (0..10000) |pos| {
+        const target = s.pick(pos, &row);
+        if (s.propose(pos, &row).id == 9) tail += 1;
+        try std.testing.expectEqual(target, s.pick(pos, &row));
+    }
+    // exp(-3) / (1 + exp(-3)) is just below 5%. A top-p filter would drop it.
+    try std.testing.expect(tail > 350 and tail < 600);
+    const wide = [_]Entry{ .{ .id = 5, .raw = 0 }, .{ .id = 9, .raw = -1000 } };
+    try std.testing.expectEqual(1, draftWeights(&wide, &weights));
 }
 
 test "parallel top-k matches full vocabulary sort, including ties" {
