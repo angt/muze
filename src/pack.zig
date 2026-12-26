@@ -409,7 +409,7 @@ test "ARM verification shares packed activations across fused gate and up" {
     pool.run(Pool.matrix(L.h, .sdot, .stripe4, 0, 32, null, weights[size..], inputs, &up, rows));
     Pool.swiglu(&expected, &up);
     inline for (std.enums.values(q4.Mode)) |mode| {
-        if (comptime mode.words() != 2 or !q4.Dot.sdot.supports(mode)) continue;
+        if (comptime !mode.interleaved() or !q4.Dot.sdot.supports(mode)) continue;
         const n = comptime mode.exactBatch().?;
         @memset(&gate, std.math.nan(f32));
         @memset(&up, std.math.nan(f32));

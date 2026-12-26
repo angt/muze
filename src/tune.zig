@@ -331,6 +331,7 @@ pub const Layer = struct {
 // The search can select any compiled implementation. Only its winners
 // are instantiated in the installed engine.
 fn buildJob(comptime k: usize, comptime head: bool, kernel: Kernel, tile: ?usize, data: []const u8, x: []const q4.Input, out: []f32, stride: usize) Pool.Job {
+    @setEvalBranchQuota(2048);
     inline for (std.enums.values(q4.Dot)) |dot| {
         if (comptime !dot.available()) continue;
         inline for (modes) |mode| {
@@ -1004,11 +1005,13 @@ fn nominate(f: Fixture, pool: *Pool, stage: Stage, base: Kernel, current: Kernel
         path.dot = dot;
         var contender = path;
         var time: i64 = std.math.maxInt(i64);
-        for (modes) |mode| {
+        candidates: for (modes) |mode| {
             if ((mode == .planar) != (base.mode == .planar) or !dot.supports(mode)) continue;
             if (mode.exactBatch()) |batch| if (batch != n) continue;
-            // Only the SDOT variants get separate trials in tuneVerify.
-            if (dot == .sdot and !mode.mmla() and (mode.interleaved() or mode == .half8)) continue;
+            // Skip only the SDOT modes that get a separate trial in tuneVerify.
+            if (dot == .sdot) {
+                for (sdot_trials) |trial| if (trial.mode == mode) continue :candidates;
+            }
             if (n == 1 and mode != .planar and mode != .stripe2 and mode != .masked and mode != .ahead) continue;
             if (n > 1 and !promptMode(mode, @intCast(n)) and !(n >= 8 and mode == .mm8_16)) continue;
             if (n == 2 and mode != .planar and mode != .stripe2) continue;
@@ -1705,7 +1708,8 @@ test "fixed verification tiles never leak to a different batch or a phase" {
     var p = Plan.initial(&h);
     for (modes) |mode| {
         const batch = mode.exactBatch() orelse continue;
-        const dot = if (mode.interleaved()) q4.Dot.sdot else q4.Dot.native(q4.width);
+        const bytes: usize = if (mode.fullStripe()) @min(32, q4.width) else q4.width;
+        const dot = if (mode.interleaved()) q4.Dot.sdot else q4.Dot.native(bytes);
         const tile = Kernel{ .dot = dot, .mode = mode, .rows = 128, .workers = 4 };
         if (mode.interleaved()) try std.testing.expect(!q4.Dot.simd.supports(mode));
         for (Schedule.widths, &p.verify) |n, *job| {

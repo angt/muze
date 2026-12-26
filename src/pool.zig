@@ -273,11 +273,11 @@ pub fn runMany(p: *Pool, jobs: []const Job) void {
     p.dispatch(jobs);
 }
 
-// Each pair addresses the low and high nibbles of two or four stripe words.
+// Each pair addresses the low and high nibbles of one, two or four stripe words.
 // Pack once per dispatch, shared by Q/K/V/gate or both MLP projections.
 fn interleave(p: *Pool, comptime k: usize, comptime n: usize, comptime mode: Mode, jobs: []const Job) void {
     const half = comptime mode.words() * 4;
-    const step = comptime if (mode.mmla()) 2 else 1;
+    const step = comptime if (mode.mmla() or mode.words() == 1) 2 else 1;
     const pairs = (n + step - 1) / step;
     const x = jobs[0].x;
     std.debug.assert(x.len == n);

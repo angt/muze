@@ -142,6 +142,8 @@ pub const Dot = enum(u8) {
     pub fn supports(d: Dot, mode: Mode) bool {
         if (!d.available()) return false;
         if (mode.mmla()) return i8mm and d == .sdot;
+        // A 512-bit dot already covers all 16 rows in tile5 and tile6.
+        if (mode.fullStripe() and d == .vnni512) return false;
         if (mode.exactBatch() != null) return !mode.interleaved() or d == .sdot;
         // SDOT half8 is a verification override, never a phase default.
         if (mode == .half8) return d == .vnni256 or d == .sdot;
@@ -224,18 +226,24 @@ pub const Mode = enum(u8) {
     mmla6,
     mmla7,
     mmla8,
+    full5,
+    full6,
     _,
 
     // Verification only. Consume the entire batch in one stripe pass.
     pub fn exactBatch(mode: Mode) ?usize {
         return switch (mode) {
             .lane4, .mmla4 => 4,
-            .tile5, .zip5, .lane5, .mmla5 => 5,
-            .tile6, .zip6, .lane6, .mmla6 => 6,
+            .tile5, .full5, .zip5, .lane5, .mmla5 => 5,
+            .tile6, .full6, .zip6, .lane6, .mmla6 => 6,
             .tile7, .zip7, .lane7, .mmla7 => 7,
             .lane8, .mmla8 => 8,
             else => null,
         };
+    }
+
+    pub fn fullStripe(mode: Mode) bool {
+        return mode == .full5 or mode == .full6;
     }
 
     pub fn mmla(mode: Mode) bool {
@@ -251,6 +259,10 @@ pub const Mode = enum(u8) {
         return switch (mode) {
             .lane4, .lane5, .lane6, .lane7, .lane8 => 2,
             .zip5, .zip6, .zip7 => 4,
+            // SDOT needs 20 or 24 accumulators for a full stripe. At six
+            // tokens, pack two per vector to leave room for the weights.
+            .full5 => if (Dot.sdot.available()) 2 else 0,
+            .full6 => if (Dot.sdot.available()) 1 else 0,
             else => 0,
         };
     }
@@ -486,7 +498,7 @@ pub const Stripe = extern struct {
         if (comptime mode.mmla() or (mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
             return smallMM(batch, mode, groups, x, codes, out, stride);
         const half_tile = comptime mode == .half4 or mode == .half8 or
-            (mode.exactBatch() != null and batch > 4 and path.bytes() < 64);
+            (mode.exactBatch() != null and batch > 4 and path.bytes() < 64 and !mode.fullStripe());
         const rows = if (half_tile and batch >= 4) 8 else 16;
         inline for (0..16 / rows) |part| panel(groups, path, batch, rows, part * rows, mode, ahead, x, codes, out, stride);
     }
@@ -516,19 +528,22 @@ pub const Stripe = extern struct {
                     const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
                     inline for (0..4 / step) |j| @prefetch(&groups[g + ahead].codes[4 * i + j * step], .{});
                 }
-                // Lanes 0,1 hold the low-nibble activations for two Q2
-                // words, lanes 2,3 the high ones. Reuse one vector per token.
-                if (comptime mode.words() == 2) {
+                // Lanes 0,1 hold two low-nibble inputs, lanes 2,3 the high
+                // ones. Pair adjacent words of one token or two tokens of one word.
+                const words = comptime mode.words();
+                if (words == 1 or words == 2) {
+                    const tokens = 2 / words;
                     inline for (0..4) |j| {
-                        const base = (g * 16 + i * 2 + j / 2) * batch;
+                        const base = (g * 32 + i * 4 + j) / words * (batch / tokens);
                         inline for (0..blocks) |z| {
                             const w: W = group.codes[4 * i + j][start * 4 + z * n ..][0..n].*;
                             inline for (0..2) |high| {
                                 const v = if (high == 1) w >> @splat(4) else w & @as(W, @splat(15));
                                 inline for (0..batch) |b| {
-                                    const q = interleaved[(base + b) * 16 ..][0..16];
+                                    const q = interleaved[(base + b / tokens) * 16 ..][0..16];
+                                    const lane = j % words + b % tokens;
                                     const acc = &a[b][z][0];
-                                    acc.* = madd(path, n, acc.*, v, broadcast(n, q, j % 2 + high * 2));
+                                    acc.* = madd(path, n, acc.*, v, broadcast(n, q, lane + high * 2));
                                 }
                             }
                         }
