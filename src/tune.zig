@@ -844,10 +844,9 @@ const TrialGraph = struct {
     pub fn time(t: TrialGraph, i: usize) i64 {
         const g = t.graphs[i];
         if (t.check == .decode_pin or t.check == .prompt_pin) place(t.host, g.plan.pin);
+        if (sdotWidth(t.check)) |n| return g.run(n, Graph.cycle, Graph.cycle_rows);
         inline for (Schedule.widths) |n| {
-            const sdot = comptime sdotTrial(n);
-            if (t.check == verifyCheck(n) or (sdot != null and t.check == sdot.?.check))
-                return g.run(n, Graph.cycle, Graph.cycle_rows);
+            if (t.check == verifyCheck(n)) return g.run(n, Graph.cycle, Graph.cycle_rows);
         }
         return switch (t.check) {
             .prompt, .prompt_pin => g.prefill(),
@@ -883,10 +882,7 @@ fn improves(tests: *Paired, h: *const Host, g: *Graph, next: *Graph, check: Pair
     var b = Pool{ .io = g.pool.io };
     try before.startPool(&a, h);
     defer a.stop();
-    const shared = std.meta.eql(p.teams(), q.teams()) or switch (check) {
-        .verify5_zip, .verify6_zip, .verify7_zip, .verify8_sdot => true,
-        else => false,
-    };
+    const shared = std.meta.eql(p.teams(), q.teams()) or sdotWidth(check) != null;
     if (shared) {
         after.pool = &a;
         after.cache.pool = &a;
@@ -1071,14 +1067,24 @@ fn verifyCheck(comptime n: usize) Paired.Check {
     return @field(Paired.Check, std.fmt.comptimePrint("verify{d}", .{n}));
 }
 
-fn sdotTrial(comptime n: usize) ?struct { mode: Mode, check: Paired.Check } {
-    return switch (n) {
-        5 => .{ .mode = .zip5, .check = .verify5_zip },
-        6 => .{ .mode = .zip6, .check = .verify6_zip },
-        7 => .{ .mode = .zip7, .check = .verify7_zip },
-        8 => .{ .mode = .half8, .check = .verify8_sdot },
-        else => null,
-    };
+// Each challenger inherits the incumbent's team and gets a fresh paired test.
+const sdot_trials = [_]struct { mode: Mode, check: Paired.Check }{
+    .{ .mode = .zip5, .check = .verify5_zip },
+    .{ .mode = .zip6, .check = .verify6_zip },
+    .{ .mode = .zip7, .check = .verify7_zip },
+    .{ .mode = .half8, .check = .verify8_sdot },
+    .{ .mode = .lane4, .check = .verify4_lane },
+    .{ .mode = .lane5, .check = .verify5_lane },
+    .{ .mode = .lane6, .check = .verify6_lane },
+    .{ .mode = .lane7, .check = .verify7_lane },
+    .{ .mode = .lane8, .check = .verify8_lane },
+};
+
+fn sdotWidth(check: Paired.Check) ?usize {
+    for (sdot_trials) |trial| {
+        if (check == trial.check) return if (trial.mode == .half8) 8 else trial.mode.exactBatch().?;
+    }
+    return null;
 }
 
 fn verifyDigest(g: *Graph, n: usize) u64 {
@@ -1128,15 +1134,17 @@ fn tuneVerify(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !
         try confirmVerify(tests, h, g, i, if (std.meta.eql(best, base)) .{} else best, verifyCheck(n));
 
         // Challenge the selected Q2 graph without adding a worker boundary.
-        const trial = comptime sdotTrial(n) orelse continue;
         if (q4.Dot.sdot.available() and base.mode != .planar) {
-            const pick = if (plan.verify[i].workers != 0) plan.verify[i] else base;
-            try confirmVerify(tests, h, g, i, .{
-                .dot = .sdot,
-                .mode = trial.mode,
-                .rows = pick.rows,
-                .workers = pick.workers,
-            }, trial.check);
+            inline for (sdot_trials) |trial| {
+                if (comptime sdotWidth(trial.check) != n) continue;
+                const pick = if (plan.verify[i].workers != 0) plan.verify[i] else base;
+                try confirmVerify(tests, h, g, i, .{
+                    .dot = .sdot,
+                    .mode = trial.mode,
+                    .rows = pick.rows,
+                    .workers = pick.workers,
+                }, trial.check);
+            }
         }
     }
 }

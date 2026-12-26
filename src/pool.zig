@@ -90,7 +90,7 @@ pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, com
     const row_bytes = k / 256 * 132;
     const kernel = struct {
         fn prepare(pool: *Pool, jobs: []const Job) void {
-            pool.interleave(k, reuse, jobs);
+            pool.interleave(k, reuse, mode.words() * 4, jobs);
         }
 
         fn run(j: *const Job, i: usize) void {
@@ -272,19 +272,21 @@ pub fn runMany(p: *Pool, jobs: []const Job) void {
     p.dispatch(jobs);
 }
 
-// Each 32-byte pair addresses the low and high nibbles of four stripe words.
+// Each pair addresses the low and high nibbles of two or four stripe words.
 // Pack once per dispatch, shared by Q/K/V/gate or both MLP projections.
-fn interleave(p: *Pool, comptime k: usize, comptime n: usize, jobs: []const Job) void {
+fn interleave(p: *Pool, comptime k: usize, comptime n: usize, comptime half: usize, jobs: []const Job) void {
     const x = jobs[0].x;
     std.debug.assert(x.len == n);
     var codes: [n * k]i8 align(64) = undefined;
+    var next: usize = 0;
     for (0..k / 256) |g| {
-        for (0..8) |i| {
-            const off = g * 256 + i * 16;
+        for (0..128 / half) |i| {
+            const off = g * 256 + i * half;
             inline for (0..n) |b| {
-                const pair = codes[((g * 8 + i) * n + b) * 32 ..][0..32];
-                pair[0..16].* = x[b].q[off..][0..16].*;
-                pair[16..32].* = x[b].q[off + 128 ..][0..16].*;
+                const pair = codes[next..][0 .. 2 * half];
+                pair[0..half].* = x[b].q[off..][0..half].*;
+                pair[half..].* = x[b].q[off + 128 ..][0..half].*;
+                next += 2 * half;
             }
         }
     }

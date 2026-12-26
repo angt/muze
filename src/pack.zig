@@ -385,6 +385,42 @@ test "striped and planar kernels agree across a half-full final job" {
     }
 }
 
+test "SDOT verification shares packed activations across fused gate and up" {
+    if (comptime !q4.Dot.sdot.available()) return;
+    const Pool = @import("pool.zig");
+    const rows = 48;
+    const size = rows * (L.h / 256) * 132;
+    var rng = std.Random.DefaultPrng.init(42);
+    var weights: [2 * size]u8 align(64) = undefined;
+    q4.synthetic(rng.random(), &weights, L.h, null);
+    const inputs = try std.testing.allocator.alloc(q4.Input, 8);
+    defer std.testing.allocator.free(inputs);
+    for (inputs) |*x| {
+        var row: [L.h]f32 = undefined;
+        for (&row) |*v| v.* = rng.random().float(f32) * 2 - 1;
+        x.quantize(&row);
+    }
+
+    var pool: Pool = .{ .io = std.testing.io };
+    var gate: [8 * rows]f32 = undefined;
+    var up: [8 * rows]f32 = undefined;
+    var expected: [8 * rows]f32 = undefined;
+    pool.run(Pool.matrix(L.h, .sdot, .stripe4, 0, 32, null, weights[0..size], inputs, &expected, rows));
+    pool.run(Pool.matrix(L.h, .sdot, .stripe4, 0, 32, null, weights[size..], inputs, &up, rows));
+    Pool.swiglu(&expected, &up);
+    inline for (std.enums.values(q4.Mode)) |mode| {
+        if (comptime mode.words() != 2) continue;
+        const n = comptime mode.exactBatch().?;
+        @memset(&gate, std.math.nan(f32));
+        @memset(&up, std.math.nan(f32));
+        var job = Pool.matrix(L.h, .sdot, mode, 0, 32, null, weights[0..size], inputs[0..n], &gate, rows);
+        const second = Pool.matrix(L.h, .sdot, mode, 0, 32, null, weights[size..], inputs[0..n], &up, rows);
+        job.up = &second;
+        pool.run(job);
+        try std.testing.expectEqualSlices(f32, expected[0 .. n * rows], gate[0 .. n * rows]);
+    }
+}
+
 test "fragmented Xet writes preserve all codes and FP16 pairs of a K projection" {
     const io = std.testing.io;
     var dir = std.testing.tmpDir(.{});

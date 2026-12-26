@@ -213,20 +213,36 @@ pub const Mode = enum(u8) {
     zip5,
     zip6,
     zip7,
+    lane4,
+    lane5,
+    lane6,
+    lane7,
+    lane8,
     _,
 
     // Verification only. Consume the stripe without a 4+2+1 tail.
     pub fn exactBatch(mode: Mode) ?usize {
         return switch (mode) {
-            .tile5, .zip5 => 5,
-            .tile6, .zip6 => 6,
-            .tile7, .zip7 => 7,
+            .lane4 => 4,
+            .tile5, .zip5, .lane5 => 5,
+            .tile6, .zip6, .lane6 => 6,
+            .tile7, .zip7, .lane7 => 7,
+            .lane8 => 8,
             else => null,
         };
     }
 
+    // Number of consecutive Q2 words sharing one packed activation pair.
+    pub fn words(mode: Mode) usize {
+        return switch (mode) {
+            .lane4, .lane5, .lane6, .lane7, .lane8 => 2,
+            .zip5, .zip6, .zip7 => 4,
+            else => 0,
+        };
+    }
+
     pub fn interleaved(mode: Mode) bool {
-        return mode == .zip5 or mode == .zip6 or mode == .zip7;
+        return mode.words() != 0;
     }
 
     // Tokens sharing an unpacked weight tile. Keep the original mm8 name
@@ -451,7 +467,8 @@ pub const Stripe = extern struct {
         @setEvalBranchQuota(8192);
         if (comptime (mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
             return smallMM(batch, groups, x, out, stride);
-        const half_tile = comptime mode == .half4 or mode == .half8 or (mode.exactBatch() != null and path.bytes() < 64);
+        const half_tile = comptime mode == .half4 or mode == .half8 or
+            (mode.exactBatch() != null and batch > 4 and path.bytes() < 64);
         const rows = if (half_tile and batch >= 4) 8 else 16;
         inline for (0..16 / rows) |part| panel(groups, path, batch, rows, part * rows, mode, ahead, x, codes, out, stride);
     }
@@ -480,6 +497,25 @@ pub const Stripe = extern struct {
                 if (ahead != 0 and batch == 1 and g + ahead < groups.len) {
                     const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
                     inline for (0..4 / step) |j| @prefetch(&groups[g + ahead].codes[4 * i + j * step], .{});
+                }
+                // Lanes 0,1 hold the low-nibble activations for two Q2
+                // words, lanes 2,3 the high ones. Reuse one vector per token.
+                if (comptime mode.words() == 2) {
+                    inline for (0..4) |j| {
+                        const base = (g * 16 + i * 2 + j / 2) * batch;
+                        inline for (0..blocks) |z| {
+                            const w: W = group.codes[4 * i + j][start * 4 + z * n ..][0..n].*;
+                            inline for (0..2) |high| {
+                                const v = if (high == 1) w >> @splat(4) else w & @as(W, @splat(15));
+                                inline for (0..batch) |b| {
+                                    const q = interleaved[(base + b) * 16 ..][0..16];
+                                    const acc = &a[b][z][0];
+                                    acc.* = madd(path, n, acc.*, v, broadcast(n, q, j % 2 + high * 2));
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
                 // Eight tokens by eight rows use 16 accumulators. Consume one
                 // nibble at a time so only eight activation vectors stay live.
