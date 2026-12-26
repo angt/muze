@@ -35,7 +35,7 @@ pub const Kernel = extern struct {
     prefetch: u8 = 0,
 
     pub fn isa(k: Kernel, pair: bool) []const u8 {
-        return if (!pair and (k.mode == .mm4 or k.mode.mm8Tokens() != 0)) "i8mm" else @tagName(k.dot);
+        return if (!pair and (k.mode.mmla() or k.mode == .mm4 or k.mode.mm8Tokens() != 0)) "i8mm" else @tagName(k.dot);
     }
 
     pub fn configured(comptime phase: anytype, comptime prefetch: usize) Kernel {

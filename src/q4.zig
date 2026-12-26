@@ -141,6 +141,7 @@ pub const Dot = enum(u8) {
 
     pub fn supports(d: Dot, mode: Mode) bool {
         if (!d.available()) return false;
+        if (mode.mmla()) return i8mm and d == .sdot;
         if (mode.exactBatch() != null) return !mode.interleaved() or d == .sdot;
         // SDOT half8 is a verification override, never a phase default.
         if (mode == .half8) return d == .vnni256 or d == .sdot;
@@ -218,22 +219,35 @@ pub const Mode = enum(u8) {
     lane6,
     lane7,
     lane8,
+    mmla4,
+    mmla5,
+    mmla6,
+    mmla7,
+    mmla8,
     _,
 
-    // Verification only. Consume the stripe without a 4+2+1 tail.
+    // Verification only. Consume the entire batch in one stripe pass.
     pub fn exactBatch(mode: Mode) ?usize {
         return switch (mode) {
-            .lane4 => 4,
-            .tile5, .zip5, .lane5 => 5,
-            .tile6, .zip6, .lane6 => 6,
-            .tile7, .zip7, .lane7 => 7,
-            .lane8 => 8,
+            .lane4, .mmla4 => 4,
+            .tile5, .zip5, .lane5, .mmla5 => 5,
+            .tile6, .zip6, .lane6, .mmla6 => 6,
+            .tile7, .zip7, .lane7, .mmla7 => 7,
+            .lane8, .mmla8 => 8,
             else => null,
+        };
+    }
+
+    pub fn mmla(mode: Mode) bool {
+        return switch (mode) {
+            .mmla4, .mmla5, .mmla6, .mmla7, .mmla8 => true,
+            else => false,
         };
     }
 
     // Number of consecutive Q2 words sharing one packed activation pair.
     pub fn words(mode: Mode) usize {
+        if (mode.mmla()) return 2;
         return switch (mode) {
             .lane4, .lane5, .lane6, .lane7, .lane8 => 2,
             .zip5, .zip6, .zip7 => 4,
@@ -296,10 +310,10 @@ pub const Stripe = extern struct {
         p.* = .{ .scale = s.scale[lane], .offset = s.offset[lane] };
     }
 
-    // For 4 or 8 tokens, feed SMMLA directly. Zip Q2 words into the
-    // two contiguous 8-byte rows that SMMLA expects. Keep the pack shared
-    // with SDOT decode and put lanes back in row order before correction.
-    fn smallMM(comptime batch: usize, groups: []const Stripe, x: []const Input, out: []f32, stride: usize) void {
+    // Zip Q2 words into the two 8-byte rows that SMMLA expects. Keep
+    // the same pack as SDOT and restore row order before correction.
+    fn smallMM(comptime batch: usize, comptime mode: Mode, groups: []const Stripe, x: []const Input, codes: Codes(mode), out: []f32, stride: usize) void {
+        const pairs = (batch + 1) / 2;
         const I = @Vector(4, i32);
         const V = @Vector(4, f32);
         const W = @Vector(4, u32);
@@ -308,7 +322,7 @@ pub const Stripe = extern struct {
             const start = part * 8;
             var sums: [batch][2]V = @splat(@splat(@splat(0)));
             for (groups, 0..) |*group, g| {
-                var acc: [batch / 2][4]I = @splat(@splat(@splat(0)));
+                var acc: [pairs][4]I = @splat(@splat(@splat(0)));
                 for (0..16) |i| {
                     inline for (0..2) |z| {
                         const off = start * 4 + z * 16;
@@ -316,11 +330,15 @@ pub const Stripe = extern struct {
                         const b: W = @bitCast(@as(B, group.codes[2 * i + 1][off..][0..16].*));
                         inline for (0..2) |j| {
                             const w: B = @bitCast(@shuffle(u32, a, b, if (j == 0) [_]i32{ 0, -1, 1, -2 } else [_]i32{ 2, -3, 3, -4 }));
-                            inline for (0..batch / 2) |p| {
+                            inline for (0..pairs) |p| {
                                 const dotp = &acc[p][2 * z + j];
                                 inline for (0..2) |high| {
-                                    const k = g * 256 + high * 128 + i * 8;
-                                    const q = x[2 * p].q[k..][0..8].* ++ x[2 * p + 1].q[k..][0..8].*;
+                                    const q = if (comptime mode.mmla())
+                                        codes[((g * 16 + i) * pairs + p) * 32 + high * 16 ..][0..16].*
+                                    else blk: {
+                                        const k = g * 256 + high * 128 + i * 8;
+                                        break :blk x[2 * p].q[k..][0..8].* ++ x[2 * p + 1].q[k..][0..8].*;
+                                    };
                                     const v = if (high == 0) w & @as(B, @splat(15)) else w >> @splat(4);
                                     dotp.* = @"llvm.aarch64.neon.smmla.v4i32.v16i8"(dotp.*, q, @bitCast(v));
                                 }
@@ -465,8 +483,8 @@ pub const Stripe = extern struct {
 
     pub fn mul(groups: []const Stripe, comptime path: Dot, comptime batch: usize, comptime mode: Mode, comptime ahead: usize, x: []const Input, codes: Codes(mode), out: []f32, stride: usize) void {
         @setEvalBranchQuota(8192);
-        if (comptime (mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
-            return smallMM(batch, groups, x, out, stride);
+        if (comptime mode.mmla() or (mode == .mm4 and batch == 4) or (mode.mm8Tokens() != 0 and batch >= 4))
+            return smallMM(batch, mode, groups, x, codes, out, stride);
         const half_tile = comptime mode == .half4 or mode == .half8 or
             (mode.exactBatch() != null and batch > 4 and path.bytes() < 64);
         const rows = if (half_tile and batch >= 4) 8 else 16;

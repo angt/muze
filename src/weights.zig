@@ -32,7 +32,7 @@ draft: bool = false,
 hot_head: bool = false,
 cold: usize = 1,
 outputs: usize = 0,
-downs: usize = 0,
+ffns: usize = 0,
 mapped: usize = 0,
 low: usize = 0,
 automatic: ?struct { allocator: std.mem.Allocator, fixed: usize } = null,
@@ -40,6 +40,7 @@ locks: Locks = .{},
 assistant: [2][]const u8 = @splat(&.{}),
 restore: usize = 0,
 evicted: bool = false,
+quiet: u8 = 0,
 passes: usize = 0,
 page_ins: usize = 0,
 target_end: ?usize = null,
@@ -75,15 +76,16 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, bud
 }
 
 fn split(w: *Weights, budget: usize) void {
-    // Spread reads over attention outputs and, for larger draft shortfalls,
-    // down projections. Both are standalone, so QKV and SwiGLU stay fused.
+    // Stream outputs and down first. With a larger draft shortfall,
+    // split only the SwiGLU pairs we need to, keeping QKV together.
     const gap = scan_bytes -| budget;
     const excess = gap -| L.layers * output.len;
-    w.downs = if (w.draft and excess <= L.layers * down.len)
+    const per_layer: usize = if (w.draft) 3 else 1;
+    w.ffns = if (excess <= per_layer * L.layers * down.len)
         std.math.divCeil(usize, excess, down.len) catch unreachable
     else
         0;
-    const rest = gap - w.downs * down.len;
+    const rest = gap - w.ffns * down.len;
     w.outputs = if (rest <= head.len + L.layers * output.len)
         @min(L.layers, std.math.divCeil(usize, rest, output.len) catch unreachable)
     else
@@ -116,17 +118,19 @@ fn interleaved(w: *const Weights, id: usize) bool {
     if (w.outputs == 0) return false;
     const count = switch (L.parts[id].kind) {
         .output => w.outputs,
-        .down => w.downs,
+        .down => w.ffns,
+        // Keep a mapped up projection between two streamed matrices.
+        .swish => w.ffns -| L.layers,
+        .up => w.ffns -| 2 * L.layers,
         else => return false,
     };
     const layer = (id - 1) / 9;
-    if (!w.draft) return layer * count % L.layers < count;
     // Keep previously streamed layers cold as the count grows.
     comptime std.debug.assert(std.math.gcd(19, L.layers) == 1);
     return layer * 19 % L.layers < count;
 }
 
-fn isMapped(w: *const Weights, id: usize) bool {
+pub fn isMapped(w: *const Weights, id: usize) bool {
     if (id == L.last + 1 and w.hot_head) return true;
     return id < w.cold and !w.interleaved(id);
 }
@@ -254,6 +258,19 @@ fn targetFaults(w: *Weights, now: usize) usize {
     return if (w.passes >= 2) faults else 0;
 }
 
+// A target can be quiet while the assistant is paging. Count the entire
+// interval before targetFaults advances the baseline.
+fn probe(w: *Weights, now: usize) bool {
+    if (!w.evicted or w.restore <= w.mapped or w.passes < 2 or
+        now -| w.page_ins > w.mapped / std.heap.pageSize() / 256)
+    {
+        w.quiet = 0;
+        return false;
+    }
+    w.quiet = (w.quiet + 1) % 4;
+    return w.quiet == 0;
+}
+
 fn adapt(w: *Weights) !void {
     if (os != .macos and os != .linux) return;
     const auto = w.automatic orelse return;
@@ -267,13 +284,15 @@ fn adapt(w: *Weights) !void {
     } else std.math.maxInt(usize);
     // A fully streamed pass can still have a mapping to recover after unlock.
     if (w.cold <= 1 and w.locks.limit == 0 and w.restore <= w.mapped) return;
-    const repeated = w.targetFaults(host.pageIns()) * std.heap.pageSize();
+    const now = host.pageIns();
+    const retry = w.probe(now);
+    const repeated = w.targetFaults(now) * std.heap.pageSize();
     defer w.passes += 1;
     const mapped = w.mapped;
     const can_grow = repeated <= mapped / 256;
     const pinned = os == .macos and w.locks.bytes != 0;
     // Loading the assistant can evict target pages even without locks.
-    const check = pressure or (w.draft and !can_grow) or
+    const check = pressure or retry or (w.draft and !can_grow) or
         ((w.restore > mapped or w.locks.limit != 0) and w.passes % 16 == 4);
     if (!check and w.passes % 16 != 1 and repeated <= mapped / 8) return;
     const missing = w.missingBytes(check);
@@ -286,13 +305,21 @@ fn adapt(w: *Weights) !void {
         if (!pressure and w.locks.limit != 0) w.balance(host.includingLocked(w.io, w.locks.bytes), os != .macos);
     } else if (check and !pressure) {
         const plan = host.includingLocked(w.io, w.locks.bytes);
-        if ((missing == 0 or w.cold <= 1) and can_grow) w.recover(plan, auto.fixed);
+        if ((missing == 0 or w.cold <= 1) and can_grow and (!w.evicted or retry)) {
+            w.recover(plan, auto.fixed);
+            if (retry and w.outputs != 0 and w.mapped == mapped) w.growPartial(plan, auto.fixed);
+        }
         w.balance(plan, os != .macos);
     }
 }
 
 fn shrink(w: *Weights, a: std.mem.Allocator, budget: usize) !void {
-    if (w.cold == L.parts.len) try w.streaming(a);
+    if (w.cold == L.parts.len) {
+        try w.streaming(a);
+        // A previous full restore spent the optimistic allowance. Keep the
+        // real mapping available for another recovery under the hard budget.
+        w.restore = w.mapped;
+    }
     w.evicted = true;
     w.split(budget);
     w.low = @min(w.low, w.mapped);
@@ -306,18 +333,26 @@ pub fn report(w: *const Weights, planned: usize, label: []const u8) void {
     if (w.mapped > w.low) std.debug.print("{s}{s}auto restored mapped weights from {d} to {d} MiB\n", .{ label, gap, w.low >> 20, w.mapped >> 20 });
 }
 
-// Only try an optimistic full restore once. For partial recovery bring
-// back just the sections we can protect against another eviction.
+// After four quiet scans, reclaim at most one normal eviction step.
+// Leave space for both read buffers and ignore the first refill faults.
+fn growPartial(w: *Weights, plan: host.Plan, fixed: usize) void {
+    const room = @min(plan.budget, plan.file_limit) -| fixed -| 2 * slab;
+    const next = @min(room, w.mapped + w.mapped / 16);
+    if (next < w.mapped + down.len or next >= w.restore) return;
+    w.split(next);
+    w.passes = 0;
+}
+
+// Only try an optimistic full restore once.
 fn recover(w: *Weights, plan: host.Plan, fixed: usize) void {
     if (w.restore <= w.mapped or plan.file_limit == 0) return;
     const need = w.restore +| fixed +| 2 * slab;
     // A quiet smaller scan does not validate the estimate that just failed.
     if (!plan.fits(fixed, need) or (w.evicted and plan.budget < need)) {
-        // Grow a prefix without reshuffling the interleaved outputs of
-        // a near-fit scan on each small change in available memory.
+        // A lock allowance can also cover a partial restore.
         const target = w.locks.limit -| (w.assistant[0].len + w.assistant[1].len);
-        const room = @min(target, plan.budget -| fixed -| 2 * slab);
-        if (w.outputs == 0 and room > w.mapped) w.split(@min(room, w.restore));
+        const room = @min(target, @min(plan.budget, plan.file_limit) -| fixed -| 2 * slab);
+        if ((w.outputs == 0 or w.draft) and room > w.mapped) w.split(@min(room, w.restore));
         return;
     }
     w.split(w.restore);
@@ -504,7 +539,7 @@ test "recover expands a prefix mapping to the full scan when the file limit allo
     try file.setLength(io, head.end());
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const cold = scan_bytes - (2 << 30);
+    const cold = scan_bytes - (5 << 30);
     var w = try init(arena.allocator(), io, file, 128, cold, false);
     defer w.deinit();
     if (w.mapping == null) return error.SkipZigTest;
@@ -577,6 +612,38 @@ test "partial recovery needs both memory and lock allowance" {
     try std.testing.expect(w.hot_head and w.restore == scan_bytes);
 }
 
+test "a quiet draft can restore part of the scan after unlocking" {
+    var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128, .draft = true };
+    w.restore = scan_bytes;
+    w.evicted = true;
+    w.split(8148 << 20);
+    w.passes = 2;
+    const old = w.mapped;
+    const fixed = 1692 << 20;
+    const cost = fixed + 2 * slab;
+    for (0..3) |_| try std.testing.expect(!w.probe(0));
+    // The target was quiet, but the assistant paged.
+    w.target_end = 0;
+    try std.testing.expect(!w.probe(100_000));
+    try std.testing.expectEqual(0, w.targetFaults(100_000));
+    for (0..3) |_| try std.testing.expect(!w.probe(100_000));
+    try std.testing.expect(w.probe(100_000));
+    var plan = host.Plan{ .available = scan_bytes, .budget = scan_bytes, .file_limit = 0 };
+    w.growPartial(plan, fixed);
+    try std.testing.expectEqual(old, w.mapped);
+    plan.file_limit = old + cost + down.len - 1;
+    w.growPartial(plan, fixed);
+    try std.testing.expectEqual(old, w.mapped);
+    plan.file_limit = scan_bytes;
+    w.growPartial(plan, fixed);
+    try std.testing.expect(w.mapped > old and w.mapped <= old + old / 16);
+    try std.testing.expect(!w.probe(100_000));
+    try std.testing.expectEqual(0, w.targetFaults(200_000));
+    plan.budget = w.mapped + cost + 2 * down.len;
+    w.growPartial(plan, fixed);
+    try std.testing.expect(w.mapped + cost <= plan.budget);
+}
+
 test "a near-fit scan can recover once without reallocating the reader" {
     const io = std.testing.io;
     var dir = std.testing.tmpDir(.{});
@@ -608,6 +675,47 @@ test "a near-fit scan can recover once without reallocating the reader" {
     try std.testing.expectEqual(before, w.mapped);
 }
 
+test "a second eviction can recover after quiet serial or draft passes" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "retry", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, head.end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const need = scan_bytes + 2 * slab;
+    for ([_]bool{ false, true }) |draft| {
+        var w = try init(a, io, file, 128, scan_bytes, draft);
+        defer w.deinit();
+        if (w.mapping == null) return error.SkipZigTest;
+        var plan = host.Plan{ .available = need, .budget = need, .file_limit = need };
+        try w.shrink(a, scan_bytes - (536 << 20));
+        w.recover(plan, 0);
+        try std.testing.expectEqual(scan_bytes, w.mapped);
+        try w.shrink(std.testing.failing_allocator, 11122 << 20);
+        const low = w.mapped;
+        try std.testing.expect(low <= 11122 << 20 and low + output.len > 11122 << 20);
+        try std.testing.expect(w.isMapped(L.last + 1) and w.ffns > 0);
+        for (0..L.layers) |l| {
+            const id = L.base(l);
+            for ([_]usize{ 1, 2, 3, 4, 6, 7 }) |part| try std.testing.expect(w.isMapped(id + part));
+        }
+        w.passes = 2;
+        for (0..3) |_| try std.testing.expect(!w.probe(0));
+        try std.testing.expect(w.probe(0));
+        plan.budget = low + 2 * slab + 2 * down.len;
+        w.recover(plan, 0);
+        try std.testing.expectEqual(low, w.mapped);
+        w.growPartial(plan, 0);
+        try std.testing.expect(w.mapped > low and w.mapped + 2 * slab <= plan.budget);
+        plan.budget = need;
+        w.recover(plan, 0);
+        try std.testing.expectEqual(scan_bytes, w.mapped);
+    }
+}
+
 test "near capacity spreads the shortfall over standalone outputs" {
     var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128 };
     for (0..L.layers + 1) |n| {
@@ -636,34 +744,39 @@ test "near capacity spreads the shortfall over standalone outputs" {
     }
 }
 
-test "draft shortfalls keep the head and fused projections mapped" {
+test "draft shortfalls keep the head and QKV mapped and stream down before SwiGLU" {
     var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128, .draft = true };
-    const limit = L.layers * (output.len + down.len);
-    for (0..L.layers + 1) |n| {
+    const limit = L.layers * (output.len + 3 * down.len);
+    for (0..3 * L.layers + 1) |n| {
         const gap = L.layers * output.len + n * down.len;
         w.split(scan_bytes - gap);
-        try std.testing.expectEqual(n, w.downs);
+        try std.testing.expectEqual(n, w.ffns);
         try std.testing.expectEqual(L.last + 1, w.cold);
         try std.testing.expect(w.isMapped(L.last + 1));
         var streamed: usize = 0;
         for (1..L.parts.len) |id| {
             if (w.isMapped(id)) continue;
             const s = L.parts[id];
-            try std.testing.expect(s.kind == .output or s.kind == .down);
+            switch (s.kind) {
+                .output, .down => {},
+                .swish => try std.testing.expect(n > L.layers),
+                .up => try std.testing.expect(n > 2 * L.layers),
+                else => return error.UnexpectedStream,
+            }
             streamed += s.len;
         }
         try std.testing.expectEqual(gap, streamed);
     }
-    for ([_]usize{ 10117, 11697, 10939, 11177, 11921 }) |mib| {
+    for ([_]usize{ 8148, 9297, 10117, 11697, 10939, 11177, 11921 }) |mib| {
         const budget = mib << 20;
         w.split(budget);
         try std.testing.expect(w.mapped <= budget and budget - w.mapped < output.len + L.page);
-        try std.testing.expect(w.downs != 0 and w.cold == L.last + 1);
+        try std.testing.expect(w.ffns != 0 and w.cold == L.last + 1);
     }
     w.split(scan_bytes - limit - 1);
-    try std.testing.expect(w.downs == 0 and w.outputs == 0 and w.hot_head);
+    try std.testing.expect(w.ffns == 0 and w.outputs == 0 and w.hot_head);
     w.split(scan_bytes);
-    try std.testing.expect(w.downs == 0 and w.cold == L.parts.len);
+    try std.testing.expect(w.ffns == 0 and w.cold == L.parts.len);
 }
 
 test "interleaved reads follow the same order as the layer loop" {

@@ -222,25 +222,30 @@ fn round(v: V) V {
 
 // The dynamic convolutions and transition projection stay in BF16.
 fn multiply(j: *const Pool.Job, tile: usize) void {
-    // Specialize short blocks so the per-token accumulators stay in registers.
-    switch (j.out.len / j.stride) {
-        inline 1...7 => |n| multiplyRows(j, tile, n),
-        else => |n| multiplyRows(j, tile, n),
+    // A runtime-sized accumulator array spills at wider draft widths.
+    // Keep the 16-lane reduction order within each token.
+    const n = j.out.len / j.stride;
+    const block = if (q4.wide) 8 else 4;
+    var first: usize = 0;
+    while (n - first >= 8) : (first += block) multiplyRows(j, tile, first, block);
+    switch (n - first) {
+        0 => {},
+        inline 1...7 => |len| multiplyRows(j, tile, first, len),
+        else => unreachable,
     }
 }
 
-inline fn multiplyRows(j: *const Pool.Job, tile: usize, n: usize) void {
+fn multiplyRows(j: *const Pool.Job, tile: usize, first: usize, comptime n: usize) void {
     const data = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(j.data)));
     for (tile * 8..tile * 8 + 8) |r| {
-        var sums: [16]V = undefined;
-        @memset(sums[0..n], @splat(0));
+        var sums: [n]V = @splat(@splat(0));
         for (0..h / 16) |i| {
             const w = wide(data[r * h + i * 16 ..][0..16].*);
-            for (sums[0..n], 0..) |*s, b| {
-                s.* = @mulAdd(V, w, j.vectors[b * h + i * 16 ..][0..16].*, s.*);
+            inline for (&sums, 0..) |*s, b| {
+                s.* = @mulAdd(V, w, j.vectors[(first + b) * h + i * 16 ..][0..16].*, s.*);
             }
         }
-        for (sums[0..n], 0..) |sum, b| j.out[b * j.stride + r] = @reduce(.Add, sum);
+        inline for (sums, 0..) |sum, b| j.out[(first + b) * j.stride + r] = @reduce(.Add, sum);
     }
 }
 

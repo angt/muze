@@ -4,6 +4,9 @@ const std = @import("std");
 const Io = std.Io;
 const L = @import("layout.zig");
 const tune = @import("tune");
+const Tuner = @import("tune.zig");
+const Block = @import("block.zig");
+const Schedule = @import("schedule.zig");
 const Draft = @import("draft.zig");
 const Engine = @import("engine.zig");
 const Pool = @import("pool.zig");
@@ -44,7 +47,20 @@ pub const Case = enum {
     draft_head,
     draft_local256,
     draft_local,
+    draft_conv8,
     draft_conv,
+    pass1,
+    pass2,
+    pass3,
+    pass4,
+    pass5,
+    pass6,
+    pass7,
+    pass8,
+    pass9,
+    pass10,
+    pass11,
+    pass12,
 };
 
 pool: *Pool,
@@ -303,10 +319,76 @@ const Projection = struct {
     }
 };
 
+// Reuse a single physical layer, with independent KV for each logical layer.
+// The full vocabulary is projected once, with target top-k at every position.
+const Pass = struct {
+    const pos = 256;
+    pool: *Pool,
+    layer: Tuner.Layer,
+    block: Block,
+    cache: A,
+    input: []Engine.State,
+
+    fn init(m: *Micro, n: usize) !Pass {
+        const b = try Block.init(m.a, n);
+        b.norms.* = @splat(@splat(1));
+        for (b.rope, pos..) |*r, i| r.* = A.Rope.init(i);
+        var cache = try A.init(m.a, m.pool.io, pos + n, A.globalBytes(pos + n));
+        cache.pool = m.pool;
+        Tuner.fillHistory(&cache);
+
+        var layer: Tuner.Layer = undefined;
+        const out = .{ b.q, b.k, b.v, b.gate, b.temp, b.swish, b.up, b.temp };
+        inline for (&layer.jobs, out, 0..) |*j, y, i| {
+            const id = comptime L.base(0) + 1 + i;
+            j.* = try m.matrix(id, L.parts[id].n, b.inputs, Engine.flat(y));
+        }
+        m.bytes *= L.layers;
+        layer.head = try m.matrix(L.last + 1, L.vocab, b.inputs, &.{});
+        layer.tops = try m.a.alloc(Sampler.Top, Engine.headWorkers(n) * n);
+        const input = try m.a.alloc(Engine.State, n);
+        floats(m.random, Engine.flat(input));
+        for (input) |*x| A.norm(x, null, 1e-5, 1);
+        return .{ .pool = m.pool, .layer = layer, .block = b, .cache = cache, .input = input };
+    }
+
+    pub fn use(t: *Pass, n: usize) void {
+        t.pool.use(Schedule.teamSize(tune, n));
+    }
+
+    pub fn project(t: *Pass, comptime stage: Schedule.Stage, _: usize, _: usize) !void {
+        t.layer.run(t.pool, stage);
+    }
+
+    pub fn attend(t: *Pass, l: usize, _: usize) !void {
+        const b = &t.block;
+        try t.cache.applyBatch(l, pos, b.rope, b.q, b.k, b.v, b.gate);
+    }
+
+    fn run(t: *Pass) !void {
+        const n = t.input.len;
+        @memcpy(t.block.x, t.input);
+        for (0..L.layers) |l| try t.block.run(t.pool, t, l, n, n);
+        t.block.finish(n);
+        t.layer.run(t.pool, .head);
+    }
+
+    fn digest(t: *Pass) !u64 {
+        return t.layer.digest(.head);
+    }
+};
+
 pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result {
     // Each case has an independent stream, including when run alone.
     var gen = std.Random.DefaultPrng.init(42);
     var m = Micro{ .a = a, .pool = pool, .random = gen.random() };
+    if (@backingInt(name) >= @backingInt(Case.pass1) and @backingInt(name) <= @backingInt(Case.pass12)) {
+        const n: usize = @backingInt(name) - @backingInt(Case.pass1) + 1;
+        var pass = try Pass.init(&m, n);
+        defer pass.cache.deinit();
+        pass.use(n);
+        return m.measure(name, n, times, &pass);
+    }
     const batch = switch (name) {
         .pair, .local_pair, .global_pair => 2,
         .draft_head => 3, // --draft 4 proposes three tokens
@@ -314,13 +396,13 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
         .verify5 => 5,
         .verify6 => 6,
         .verify7 => 7,
-        .verify8 => 8,
+        .verify8, .draft_conv8 => 8,
         .verify12 => 12,
         .verify16, .local_prompt, .global_prompt => 16,
         .prefill => tune.prefill,
         else => @as(usize, 1),
     };
-    pool.use(@import("schedule.zig").teamSize(tune, batch));
+    pool.use(Schedule.teamSize(tune, batch));
     switch (name) {
         .read => {
             m.bytes = 128 << 20;
@@ -354,7 +436,7 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
             m.bytes = std.mem.sliceAsBytes(src).len;
             return m.measure(name, 1, times, Quant{ .src = src, .dst = try a.alloc(q4.Input, src.len) });
         },
-        .draft_conv => {
+        .draft_conv, .draft_conv8 => {
             const weights = try a.alloc([L.h]u16, DraftConv.rows);
             for (weights) |*w| for (w) |*v| {
                 v.* = std.mem.nativeToLittle(u16, 0x3f00 + @as(u16, m.random.int(u8)));

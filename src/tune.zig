@@ -254,12 +254,12 @@ const Trial = struct {
 
 // Shapes, fusion boundaries and block sizes match Engine.projection.
 // Reuse a single physical layer across the 39 local and 13 global layers.
-const Layer = struct {
+pub const Layer = struct {
     jobs: [8]Pool.Job,
     head: Pool.Job,
     tops: []Sampler.Top,
 
-    fn run(l: *Layer, pool: *Pool, stage: Stage) void {
+    pub fn run(l: *Layer, pool: *Pool, stage: Stage) void {
         switch (stage) {
             .qkv => pool.runMany(l.jobs[0..4]),
             .out => pool.run(l.jobs[4]),
@@ -299,7 +299,7 @@ const Layer = struct {
         l.head.x = x;
     }
 
-    fn digest(l: *Layer, stage: Stage) u64 {
+    pub fn digest(l: *Layer, stage: Stage) u64 {
         var hash = std.hash.Wyhash.init(0);
         if (stage == .head) {
             for (l.tops[0..l.head.x.len]) |*top| hash.update(std.mem.asBytes(&top.items));
@@ -612,6 +612,8 @@ fn tunePrompt(io: Io, h: *const Host, fixture: Fixture, plan: *Plan) !void {
         }
     }
 }
+
+pub const fillHistory = Graph.history;
 
 // Run the chosen paths on the same transformer block as inference. Reuse
 // one physical layer and one chunk of the head, keeping separate KV per layer.
@@ -998,7 +1000,8 @@ fn nominate(f: Fixture, pool: *Pool, stage: Stage, base: Kernel, current: Kernel
         for (modes) |mode| {
             if ((mode == .planar) != (base.mode == .planar) or !dot.supports(mode)) continue;
             if (mode.exactBatch()) |batch| if (batch != n) continue;
-            if (mode.interleaved() or (dot == .sdot and mode == .half8)) continue; // Tested directly in tuneVerify.
+            // Only the SDOT variants get separate trials in tuneVerify.
+            if (dot == .sdot and !mode.mmla() and (mode.interleaved() or mode == .half8)) continue;
             if (n == 1 and mode != .planar and mode != .stripe2 and mode != .masked and mode != .ahead) continue;
             if (n > 1 and !promptMode(mode, @intCast(n)) and !(n >= 8 and mode == .mm8_16)) continue;
             if (n == 2 and mode != .planar and mode != .stripe2) continue;
@@ -1677,7 +1680,7 @@ test "fixed verification tiles never leak to a different batch or a phase" {
         if (mode.interleaved()) try std.testing.expect(!q4.Dot.simd.supports(mode));
         for (Schedule.widths, &p.verify) |n, *job| {
             job.* = tile;
-            try std.testing.expectEqual(batch == n and dot.available(), p.valid(&h));
+            try std.testing.expectEqual(batch == n and dot.available() and (!mode.mmla() or q4.i8mm), p.valid(&h));
             job.* = .{};
         }
         p.profiles[2].jobs[0] = tile;

@@ -90,7 +90,7 @@ pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, com
     const row_bytes = k / 256 * 132;
     const kernel = struct {
         fn prepare(pool: *Pool, jobs: []const Job) void {
-            pool.interleave(k, reuse, mode.words() * 4, jobs);
+            pool.interleave(k, reuse, mode, jobs);
         }
 
         fn run(j: *const Job, i: usize) void {
@@ -128,7 +128,8 @@ pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, com
                     continue;
                 }
                 var b: usize = done;
-                inline for (.{ 8, 4, 2, 1 }) |batch| {
+                // Three tokens share one unpack, including the draft-4 vocabulary pass.
+                inline for (.{ 8, 4, 3, 2, 1 }) |batch| {
                     if (batch > reuse) continue;
                     while (b + batch <= j.x.len) : (b += batch)
                         q4.Stripe.mul(stripe, path, batch, mode, ahead, j.x[b..], {}, j.out[b * j.stride + row ..], j.stride);
@@ -274,19 +275,28 @@ pub fn runMany(p: *Pool, jobs: []const Job) void {
 
 // Each pair addresses the low and high nibbles of two or four stripe words.
 // Pack once per dispatch, shared by Q/K/V/gate or both MLP projections.
-fn interleave(p: *Pool, comptime k: usize, comptime n: usize, comptime half: usize, jobs: []const Job) void {
+fn interleave(p: *Pool, comptime k: usize, comptime n: usize, comptime mode: Mode, jobs: []const Job) void {
+    const half = comptime mode.words() * 4;
+    const step = comptime if (mode.mmla()) 2 else 1;
+    const pairs = (n + step - 1) / step;
     const x = jobs[0].x;
     std.debug.assert(x.len == n);
-    var codes: [n * k]i8 align(64) = undefined;
+    var codes: [pairs * step * k]i8 align(64) = undefined;
     var next: usize = 0;
     for (0..k / 256) |g| {
         for (0..128 / half) |i| {
             const off = g * 256 + i * half;
-            inline for (0..n) |b| {
-                const pair = codes[next..][0 .. 2 * half];
-                pair[0..half].* = x[b].q[off..][0..half].*;
-                pair[half..].* = x[b].q[off + 128 ..][0..half].*;
-                next += 2 * half;
+            // SMMLA consumes two tokens at a time. Repeat the last input
+            // for odd widths, but only correct and store real outputs.
+            inline for (0..pairs) |pair| {
+                inline for (0..2) |high| {
+                    const pos = off + high * 128;
+                    inline for (0..step) |lane| {
+                        const b = @min(pair * step + lane, n - 1);
+                        codes[next..][0..half].* = x[b].q[pos..][0..half].*;
+                        next += half;
+                    }
+                }
             }
         }
     }

@@ -138,14 +138,14 @@ fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void 
     }
 }
 
-// Dispatch the mapped projections together, preserving the producer's
-// section order for any tail that crosses the residency boundary.
+// Fuse the mapped prefix. Once a projection streams, consume the rest
+// in file order even if the next matrix is mapped again.
 fn projections(e: *Engine, start: usize, n: usize, outputs: []const []f32) !void {
     var jobs: [4]Pool.Job = undefined;
-    const mapped = @min(outputs.len, e.weights.cold -| start);
-    for (outputs[0..mapped], 0..) |out, i| {
-        const id = start + i;
-        jobs[i] = e.job(L.h, L.parts[id], try e.weights.take(id, 0), n, out);
+    var mapped: usize = 0;
+    while (mapped < outputs.len and e.weights.isMapped(start + mapped)) : (mapped += 1) {
+        const id = start + mapped;
+        jobs[mapped] = e.job(L.h, L.parts[id], try e.weights.take(id, 0), n, outputs[mapped]);
     }
     const ffn = L.parts[start].kind == .swish;
     if (ffn and mapped == 2) {

@@ -346,7 +346,7 @@ test "striped and planar kernels agree across a half-full final job" {
     defer a.free(striped);
     const back = try a.alignedAlloc(u8, .@"64", size);
     defer a.free(back);
-    // Two blocks of eight-token tiles and a 4/2/1 tail on I8MM.
+    // Two blocks of eight-token tiles and a seven-token tail on I8MM.
     const tokens = if (q4.i8mm) 128 + 8 + 7 else 15;
     const inputs = try a.alloc(q4.Input, tokens);
     defer a.free(inputs);
@@ -385,7 +385,7 @@ test "striped and planar kernels agree across a half-full final job" {
     }
 }
 
-test "SDOT verification shares packed activations across fused gate and up" {
+test "ARM verification shares packed activations across fused gate and up" {
     if (comptime !q4.Dot.sdot.available()) return;
     const Pool = @import("pool.zig");
     const rows = 48;
@@ -409,7 +409,7 @@ test "SDOT verification shares packed activations across fused gate and up" {
     pool.run(Pool.matrix(L.h, .sdot, .stripe4, 0, 32, null, weights[size..], inputs, &up, rows));
     Pool.swiglu(&expected, &up);
     inline for (std.enums.values(q4.Mode)) |mode| {
-        if (comptime mode.words() != 2) continue;
+        if (comptime mode.words() != 2 or !q4.Dot.sdot.supports(mode)) continue;
         const n = comptime mode.exactBatch().?;
         @memset(&gate, std.math.nan(f32));
         @memset(&up, std.math.nan(f32));

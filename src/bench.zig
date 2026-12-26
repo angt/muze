@@ -31,8 +31,9 @@ pub const usage = std.fmt.comptimePrint(
     \\  Optional cases for 2 and 16 queries at 2K local and 32K global
     \\    local_pair  global_pair  local_prompt  global_prompt
     \\  verify4  verify5  verify6  verify7  verify8  verify12  verify16   layer projections at each width
+    \\  pass1 .. pass12   52 layers + full top-64 head at 256 tokens, one reused layer
     \\  draft_head   full draft head for --draft 4
-    \\  draft_conv   one BF16 convolution projection for --draft 4
+    \\  draft_conv  draft_conv8   one BF16 convolution projection at width 4 or 8
     \\  draft_local256  draft_local   one draft attention layer at 256 and 2K, width 4
     \\
     \\Chat uses a local model. Run 'muze download' first.
