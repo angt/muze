@@ -229,13 +229,17 @@ pub fn use(p: *Pool, workers: usize) void {
     p.active = @intCast(workers - 1);
 }
 
-fn signal(p: *Pool, n: u32) void {
+const stopped = std.math.maxInt(u32);
+
+fn signal(p: *Pool, n: u32, stop_workers: bool) void {
     var prev: u32 = 0;
     for (&p.epoch, &p.ends) |*epoch, end| {
         if (prev == n) return;
         std.debug.assert(end <= n);
         if (end != 0) {
-            _ = epoch.fetchAdd(1, .release);
+            // Only the caller writes epochs. Reserve one value for shutdown.
+            const next = epoch.load(.monotonic) + 1;
+            epoch.store(if (stop_workers) stopped else if (next == stopped) 0 else next, .release);
             p.io.futexWake(u32, &epoch.raw, end - prev);
         }
         prev = end;
@@ -243,8 +247,7 @@ fn signal(p: *Pool, n: u32) void {
 }
 
 pub fn stop(p: *Pool) void {
-    p.jobs = &.{};
-    p.signal(p.running);
+    p.signal(p.running, true);
     for (p.threads[0..p.running]) |t| t.join();
 }
 
@@ -273,12 +276,29 @@ fn awaitChange(p: *Pool, c: *const Counter, was: u32) u32 {
     return c.load(.acquire);
 }
 
+// The high bits hold the last slot allowed to join, the low byte counts
+// workers inside work(). A wake can arrive late, even during a new job.
+// Claim the current dispatch before touching the job slice.
+const joined = std.math.maxInt(u8);
+comptime {
+    std.debug.assert(host.max_workers - 1 <= joined);
+}
+
+fn enter(p: *Pool, slot: usize) bool {
+    var state = p.pending.load(.monotonic);
+    while (slot <= state >> 8) {
+        state = p.pending.cmpxchgWeak(state, state + 1, .acquire, .monotonic) orelse return true;
+    }
+    return false;
+}
+
 fn worker(p: *Pool, id: u16, slot: usize, epoch: *const Counter) void {
     host.place(id, false);
     var seq: u32 = 0;
     while (true) {
         seq = p.awaitChange(epoch, seq);
-        if (p.jobs.len == 0) return;
+        if (seq == stopped) return;
+        if (!p.enter(slot)) continue;
         p.work(slot);
         if (p.pending.fetchSub(1, .acq_rel) == 1) p.io.futexWake(u32, &p.pending.raw, 1);
     }
@@ -364,10 +384,12 @@ fn dispatch(p: *Pool, jobs: []const Job) void {
     }
     p.jobs = jobs;
     p.next.store(0, .monotonic);
-    p.pending.store(active, .monotonic);
-    p.signal(active);
-    var left = active;
+    p.pending.store(active << 8, .release);
+    p.signal(active, false);
     p.work(0);
+    // Every task has been claimed. Close entry and count the workers
+    // still using jobs in the same operation.
+    var left = p.pending.fetchAnd(joined, .acq_rel) & joined;
     while (left != 0) left = p.awaitChange(&p.pending, left);
 }
 
@@ -466,4 +488,20 @@ test "job teams wake only the requested prefix and preserve the phase team" {
         }
     }
     for (out) |v| try std.testing.expectEqual(400, v);
+}
+
+test "late workers can only enter an open dispatch on their team" {
+    var p: Pool = .{ .io = std.testing.io };
+    p.pending.store(3 << 8, .release);
+    try std.testing.expect(p.enter(3));
+    try std.testing.expectEqual(1, p.pending.fetchAnd(joined, .acq_rel) & joined);
+    try std.testing.expect(!p.enter(2));
+    try std.testing.expectEqual(1, p.pending.fetchSub(1, .acq_rel));
+    try std.testing.expect(!p.enter(1));
+
+    p.pending.store(1 << 8, .release);
+    try std.testing.expect(!p.enter(3));
+    try std.testing.expect(p.enter(1));
+    try std.testing.expectEqual(257, p.pending.fetchSub(1, .acq_rel));
+    try std.testing.expectEqual(0, p.pending.fetchAnd(joined, .acq_rel) & joined);
 }
