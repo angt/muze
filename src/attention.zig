@@ -142,22 +142,30 @@ pub fn Heads(comptime heads: usize) type {
 
         // Keep the same call boundary whether one or both KV layouts use add.
         pub noinline fn add(s: *@This(), q: *const Q, p: anytype) void {
+            s.update(dotQ(q, p), &p.v);
+        }
+
+        inline fn dotQ(q: *const Q, p: anytype) V {
             var scores: [heads]f32 = undefined;
             inline for (0..heads) |h| {
                 const a = h * L.d;
-                const b = h / (s.result.len / p.k.len) * L.d;
+                const b = h / (q.len / p.k.len) * L.d;
                 var dot: Vec = @splat(0);
                 inline for (0..8) |j| {
                     dot = @mulAdd(Vec, q[a + j * 16 ..][0..16].*, p.k[b + j * 16 ..][0..16].*, dot);
                 }
                 scores[h] = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, L.d)));
             }
-            s.update(scores, &p.v);
+            return scores;
         }
 
         const V = @Vector(heads, f32);
         const Transpose = [L.d]V;
         fn across(s: *@This(), qt: *const Transpose, p: *const Pair(L.d)) void {
+            s.update(dotT(qt, p), &p.v);
+        }
+
+        inline fn dotT(qt: *const Transpose, p: *const Pair(L.d)) V {
             var sums: [16]V = @splat(@splat(0));
             for (0..8) |g| {
                 inline for (0..16) |c| {
@@ -167,8 +175,7 @@ pub fn Heads(comptime heads: usize) type {
             }
             var sum: V = @splat(0);
             inline for (sums) |partial| sum += partial;
-            const score = sum * @as(V, @splat(1.0 / @sqrt(@as(f32, L.d))));
-            s.update(score, &p.v);
+            return sum * @as(V, @splat(1.0 / @sqrt(@as(f32, L.d))));
         }
 
         // Softmax only needs nonpositive inputs. Clamp the tail (including
@@ -213,6 +220,38 @@ pub fn Heads(comptime heads: usize) type {
                     const prev: Vec = out.*;
                     const v: Vec = values[b + j * 16 ..][0..16].*;
                     out.* = @mulAdd(Vec, @splat(weight[h]), v, prev * @as(Vec, @splat(corr[h])));
+                }
+            }
+        }
+
+        // With a stable maximum, keep each output vector in registers for
+        // four successive FMAs. A new maximum needs the usual ordered rescaling.
+        noinline fn add4(s: *@This(), comptime transpose: bool, q: anytype, pairs: *const [4]Pair(L.d)) void {
+            const high: V = s.high;
+            var peak = high;
+            var scores: [4]V = undefined;
+            inline for (pairs, &scores) |*p, *score| {
+                score.* = if (transpose) dotT(q, p) else dotQ(q, p);
+                peak = @max(peak, score.*);
+            }
+            if (@reduce(.Or, peak > high)) {
+                for (pairs, scores) |*p, score| s.update(score, &p.v);
+                return;
+            }
+
+            var weights: [4]V = undefined;
+            inline for (scores, &weights) |score, *w| {
+                w.* = expV(score - high);
+                s.mass = @as(V, s.mass) + w.*;
+            }
+            inline for (0..heads) |h| {
+                inline for (0..8) |j| {
+                    const out = s.result[h * L.d + j * 16 ..][0..16];
+                    var acc: Vec = out.*;
+                    inline for (pairs, weights) |*p, w| {
+                        acc = @mulAdd(Vec, @splat(w[h]), p.v[j * 16 ..][0..16].*, acc);
+                    }
+                    out.* = acc;
                 }
             }
         }
@@ -306,7 +345,24 @@ pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
                 }
             };
             var index: usize = if (T == Local) oldest % kv.len else oldest;
-            for (oldest..end) |t| {
+            // Only batch contiguous keys visible to every query in this tile.
+            const shared_start = if (T == Local) start + size -| L.window else 0;
+            const shared_end = @min(start + 1, end);
+            var t: usize = oldest;
+            while (t < end) {
+                if (t >= shared_start and t + 4 <= shared_end and index + 4 <= kv.len) {
+                    var pairs: [4]Pair(L.d) = undefined;
+                    for (&pairs, 0..) |*p, k| kv[index + k].unpack(base, p);
+                    for (state, 0..) |*a, b| {
+                        const query = if (transpose) &qt[b] else j.out[first + b * L.q ..][0..n];
+                        a.add4(transpose, query, &pairs);
+                    }
+                    t += 4;
+                    index += 4;
+                    if (T == Local and index == kv.len) index = 0;
+                    continue;
+                }
+
                 var p: Pair(L.d) = undefined;
                 kv[index].unpack(base, &p);
                 index += 1;
@@ -316,6 +372,7 @@ pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
                 for (lo..hi) |b| {
                     if (transpose) state[b].across(&qt[b], &p) else state[b].add(j.out[first + b * L.q ..][0..n], &p);
                 }
+                t += 1;
             }
             if (j.vectors.len != 0) for (state, 0..) |*a, b| {
                 const off = first + b * L.q;
@@ -479,6 +536,25 @@ test "online softmax matches direct softmax when only some maxima change" {
     for (0..4) |h| {
         const got = state.result[h * L.d] / state.mass[h];
         try std.testing.expectApproxEqRel(sum[h] / mass[h], got, 1e-6);
+    }
+}
+
+test "four keys preserve ordered updates with changing and stable maxima" {
+    var q: [4 * L.d]f32 = @splat(0);
+    for (0..4) |h| q[h * L.d + h] = 1;
+    var pairs: [4]Pair(L.d) = undefined;
+    for (&pairs, 0..) |*p, i| {
+        p.k = @splat(-1);
+        p.k[i] = @floatFromInt(i + 1);
+        for (&p.v, 0..) |*v, j| v.* = @as(f32, @floatFromInt(i * L.d + j)) - 231;
+    }
+    var single: Heads(4) = .{};
+    var grouped: Heads(4) = .{};
+    // Each head sets a record on its own key, then ties it on the second pass.
+    for (0..2) |_| {
+        for (&pairs) |*p| single.add(&q, p);
+        grouped.add4(false, &q, &pairs);
+        try std.testing.expectEqualDeep(single, grouped);
     }
 }
 
