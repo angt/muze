@@ -152,10 +152,7 @@ pub fn Heads(comptime heads: usize) type {
                 }
                 scores[h] = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, L.d)));
             }
-            for (scores, 0..) |score, h| {
-                const b = h / (s.result.len / p.k.len) * L.d;
-                s.update(h, score, p.v[b..][0..L.d]);
-            }
+            s.update(scores, &p.v);
         }
 
         const V = @Vector(heads, f32);
@@ -170,30 +167,56 @@ pub fn Heads(comptime heads: usize) type {
             }
             var sum: V = @splat(0);
             inline for (sums) |partial| sum += partial;
-            const score: [heads]f32 = sum * @as(V, @splat(1.0 / @sqrt(@as(f32, L.d))));
-            for (0..heads) |h| s.update(h, score[h], &p.v);
+            const score = sum * @as(V, @splat(1.0 / @sqrt(@as(f32, L.d))));
+            s.update(score, &p.v);
         }
 
-        inline fn update(s: *@This(), h: usize, score: f32, values: *const Head) void {
-            const a = h * L.d;
-            if (score <= s.high[h]) {
-                const weight = @exp(score - s.high[h]);
-                s.mass[h] += weight;
-                inline for (0..8) |j| {
-                    const out = s.result[a + j * 16 ..][0..16];
-                    out.* = @mulAdd(Vec, @splat(weight), values[j * 16 ..][0..16].*, out.*);
-                }
+        // Softmax only needs nonpositive inputs. Clamp the tail (including
+        // the initial -inf) to keep 2^n * exp(r) in the normal f32 range.
+        inline fn expV(x: V) V {
+            const U = @Vector(heads, u32);
+            const c = @max(x, @as(V, @splat(-80)));
+            // As in q4.rne, the bias rounds x / ln(2) to an integer n.
+            // Its low bits also give us n for the exponent adjustment.
+            const bias: V = @splat(0x1.8p23);
+            const rounded = @mulAdd(V, c, @splat(std.math.log2e), bias);
+            const r = @mulAdd(V, rounded - bias, @splat(-std.math.ln2), c);
+            // Degree-6 Taylor series for exp(r) on [-ln(2)/2, ln(2)/2].
+            var p: V = @splat(1.0 / 720.0);
+            inline for (.{ 120.0, 24.0, 6.0, 2.0, 1.0, 1.0 }) |factorial| {
+                p = @mulAdd(V, r, p, @splat(1.0 / factorial));
+            }
+            const bits: U = @bitCast(p);
+            const n: U = @bitCast(rounded);
+            return @bitCast(bits +% (n << @splat(23)));
+        }
+
+        inline fn update(s: *@This(), score: V, values: anytype) void {
+            const high: V = s.high;
+            if (@reduce(.Or, score > high)) {
+                const next = @max(high, score);
+                s.high = next;
+                s.accumulate(values, expV(score - next), expV(high - next));
             } else {
-                const old = @exp(s.high[h] - score);
-                s.high[h] = score;
-                s.mass[h] = s.mass[h] * old + 1;
+                s.accumulate(values, expV(score - high), @splat(1));
+            }
+        }
+
+        inline fn accumulate(s: *@This(), values: anytype, weight: V, corr: V) void {
+            s.mass = s.mass * corr + weight;
+            const per_kv = s.result.len / values.len;
+            inline for (0..heads) |h| {
+                const a = h * L.d;
+                const b = h / per_kv * L.d;
                 inline for (0..8) |j| {
                     const out = s.result[a + j * 16 ..][0..16];
                     const prev: Vec = out.*;
-                    out.* = @as(Vec, values[j * 16 ..][0..16].*) + prev * @as(Vec, @splat(old));
+                    const v: Vec = values[b + j * 16 ..][0..16].*;
+                    out.* = @mulAdd(Vec, @splat(weight[h]), v, prev * @as(Vec, @splat(corr[h])));
                 }
             }
         }
+
         fn finish(s: *const @This(), q: *Q, gate: *const Q) void {
             for (q, gate, &s.result, 0..) |*out, g, val, i| out.* = val / s.mass[i / L.d] / (1 + @exp(-g));
         }
@@ -418,6 +441,39 @@ fn spilled(c: *Cache, comptime phase: anytype, layer: usize, pos: usize, q: []Qu
 
 pub fn apply(c: *Cache, layer: usize, pos: usize, rope: *const Rope, q: *Query, k: *KV, v: *const KV, gate: *const Query) !void {
     return c.applyBatch(layer, pos, @as(*const [1]Rope, rope), @as(*[1]Query, q), @as(*[1]KV, k), @as(*const [1]KV, v), @as(*const [1]Query, gate));
+}
+
+test "softmax weights match scalar exp over the clamped range" {
+    for (0..4096) |i| {
+        var x: [4]f32 = undefined;
+        for (&x, 0..) |*v, j| v.* = -80 * @as(f32, @floatFromInt(i * 4 + j)) / 16383;
+        const weights: [4]f32 = Heads(4).expV(x);
+        for (x, weights) |v, w| try std.testing.expectApproxEqRel(@exp(@as(f64, v)), w, 1e-6);
+    }
+}
+
+test "online softmax matches direct softmax when only some maxima change" {
+    const scores = [_][4]f32{
+        .{ 0, -2, 1, -3 },
+        .{ 2, -2, 0, 4 },
+        .{ 1, -3, -1, 0 },
+    };
+    var state: Heads(4) = .{};
+    var sum: [4]f64 = @splat(0);
+    var mass: [4]f64 = @splat(0);
+    for (scores, 0..) |row, i| {
+        const v: f32 = @floatFromInt(i + 1);
+        state.update(row, &@as(Head, @splat(v)));
+        for (row, 0..) |score, h| {
+            const w = @exp(@as(f64, score));
+            sum[h] += w * v;
+            mass[h] += w;
+        }
+    }
+    for (0..4) |h| {
+        const got = state.result[h * L.d] / state.mass[h];
+        try std.testing.expectApproxEqRel(sum[h] / mass[h], got, 1e-6);
+    }
 }
 
 test "fractional KV groups, constant inputs and GQA" {
