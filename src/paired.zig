@@ -7,6 +7,7 @@ pub const Check = enum {
     decode,
     prompt,
     prefetch,
+    spins,
     cutoff,
     decode_local,
     decode_global,

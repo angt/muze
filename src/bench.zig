@@ -437,6 +437,7 @@ const Report = struct {
     down5_rows: u8 = tune.down5_rows,
     plan: ?u64 = tune.plan_id,
     prefetch: usize = tune.prefetch,
+    spins: u32 = Pool.default_spins,
     cutoff: usize = tune.cutoff,
     prefill: usize = tune.prefill,
     decode: tune.Phase = tune.decode,
@@ -551,8 +552,8 @@ const Stats = struct {
 };
 
 fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
-    try w.print("{s}   {s}   plan {x}   prefetch {d}   switch {d}   batch {d}\n", .{
-        r.cpu, r.pack, r.plan orelse 0, r.prefetch, r.cutoff, r.prefill,
+    try w.print("{s}   {s}   plan {x}   prefetch {d}   switch {d}   batch {d}   spins {d}\n", .{
+        r.cpu, r.pack, r.plan orelse 0, r.prefetch, r.cutoff, r.prefill, r.spins,
     });
     try w.writeAll(Tuner.phase_header);
     inline for (.{ "decode", "pair", "prompt" }) |name| {
@@ -877,7 +878,7 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !
     settings.profile = settings.profile or b.settings.profile;
     if (settings.profile and settings.mode == .micro) return error.ModelOption;
     if (b.settings.mode == .check and settings.mode != .check) return error.ExpectedCheckReport;
-    var report = Report{ .version = 1, .host_id = machine, .settings = settings, .verify = comptime &Schedule.verification(tune) };
+    var report = Report{ .version = 1, .host_id = machine, .settings = settings, .spins = tune.spins, .verify = comptime &Schedule.verification(tune) };
     var file = if (b.save) |path| try newReport(.cwd(), io, path) else null;
     defer if (file) |*f| f.deinit(io);
     if (b.json or file != null or base != null) report.executable = executableId(io);

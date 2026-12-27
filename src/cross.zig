@@ -6,6 +6,7 @@ pub const ram = 0;
 pub const slab = 4 << 20;
 pub const stripes = true;
 pub const prefetch = 0;
+pub const spins = 128;
 pub const verify_us = [2][2]u32{ .{ 0, 0 }, .{ 0, 0 } };
 pub const down5_rows = 0;
 pub const cutoff = 2;

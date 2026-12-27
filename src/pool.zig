@@ -6,6 +6,8 @@ const sampler = @import("sampler.zig");
 const Top = sampler.Top;
 const Pool = @This();
 const Counter = std.atomic.Value(u32);
+const tuning = @import("builtin").is_test or @import("root") == @import("tune.zig");
+pub const default_spins = 128;
 const Kernel = *const fn (*const Job, usize) void;
 
 pub const Job = struct {
@@ -189,6 +191,7 @@ pub fn matrix(comptime k: usize, comptime path: q4.Dot, comptime mode: Mode, com
 }
 
 io: Io,
+spins: if (tuning) Counter else void = if (tuning) .init(default_spins) else {},
 threads: [host.max_workers - 1]std.Thread = undefined,
 running: u32 = 0,
 ends: [host.max_workers]u8 = @splat(0),
@@ -260,7 +263,8 @@ fn work(p: *Pool, slot: usize) void {
 }
 
 fn awaitChange(p: *Pool, c: *const Counter, was: u32) u32 {
-    for (0..128) |_| {
+    const limit = if (tuning) p.spins.load(.monotonic) else @import("tune").spins;
+    for (0..limit) |_| {
         const v = c.load(.acquire);
         if (v != was) return v;
         std.atomic.spinLoopHint();
