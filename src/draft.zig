@@ -200,7 +200,8 @@ pub fn dense(d: *const Draft) [2][]const u8 {
 
 pub fn reset(d: *Draft, a: std.mem.Allocator, capacity: usize) !usize {
     d.count = 0;
-    d.history = (try History.init(a, 5 * @min(capacity, L.window))).items;
+    const slots: usize = @min(capacity, L.window);
+    d.history = (try History.init(a, 5 * slots)).items;
     return @sizeOf(Packed) + std.mem.sliceAsBytes(d.history).len;
 }
 
@@ -485,6 +486,18 @@ pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {
         ids[i] = d.select(e.sampler, emitted + i - 1, top.items[0..16], &d.projected[i - 1], ids[i - 1]);
     }
     e.lap(.rerank);
+}
+
+test "each draft layer has a full ring at the window boundary" {
+    const a = std.heap.page_allocator;
+    var d: Draft = undefined;
+    for ([_]usize{ 819, 820, 1638, 1639, L.window - 1, L.window, L.window + 1 }) |cap| {
+        const bytes = try d.reset(a, cap);
+        defer a.free(d.history);
+        const slots: usize = @min(cap, L.window);
+        try std.testing.expectEqual(5 * slots * kv_heads, d.history.len);
+        try std.testing.expectEqual(@sizeOf(Packed) + d.history.len * @sizeOf(Pair), bytes);
+    }
 }
 
 test "DFlash stripes retain every nibble and FP16 pair across five feature slices" {
