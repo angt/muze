@@ -218,7 +218,13 @@ pub fn Heads(comptime heads: usize) type {
         }
 
         fn finish(s: *const @This(), q: *Q, gate: *const Q) void {
-            for (q, gate, &s.result, 0..) |*out, g, val, i| out.* = val / s.mass[i / L.d] / (1 + @exp(-g));
+            const n = Pool.gate_lanes;
+            for (0..q.len / n) |j| {
+                const i = j * n;
+                const val: @Vector(n, f32) = s.result[i..][0..n].*;
+                const mass: @Vector(n, f32) = @splat(s.mass[i / L.d]);
+                q[i..][0..n].* = val / mass / Pool.gateDenominator(gate[i..][0..n].*);
+            }
         }
     };
 }

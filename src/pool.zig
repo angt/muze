@@ -73,8 +73,44 @@ pub const Job = struct {
     }
 };
 
+pub const gate_lanes = q4.width / @sizeOf(f32);
+const Gate = @Vector(gate_lanes, f32);
+
+// Both gates divide by 1 + exp(-g). Match Zig 0.17.1's expf arithmetic
+// before quantization, including the linear approximation near zero.
+pub inline fn gateDenominator(g: Gate) Gate {
+    const I = @Vector(gate_lanes, i32);
+    const U = @Vector(gate_lanes, u32);
+    const one: Gate = @splat(1);
+    // Below -18 the addition rounds to one. At 128 ln(2) expf overflows.
+    const limit: Gate = @splat(128.0 * std.math.ln2);
+    const x = @min(limit, @max(@as(Gate, @splat(-18)), -g));
+    const half: Gate = @splat(0.5);
+    const bias = @select(f32, x < @as(Gate, @splat(0)), -half, half);
+    const k: I = @intFromFloat(x * @as(Gate, @splat(std.math.log2e)) + bias);
+    // Reduce x by k * ln(2) in two parts, then restore 2^k in the exponent.
+    const fk: Gate = @floatFromInt(k);
+    const hi = x - fk * @as(Gate, @splat(0x1.62e4p-1));
+    const lo = fk * @as(Gate, @splat(1.4286067653e-6));
+    const r = hi - lo;
+    const t = r * r;
+    const c = r - t * (@as(Gate, @splat(1.6666625440e-1)) - t * @as(Gate, @splat(2.7667332906e-3)));
+    const y = one + (r * c / (@as(Gate, @splat(2)) - c) - lo + hi);
+    const v = @select(f32, @abs(x) <= @as(Gate, @splat(0x1p-13)), one + x, y);
+    const bits = @as(U, @bitCast(v)) +% (@as(U, @bitCast(k)) << @splat(23));
+    const d = @select(f32, x == limit, @as(Gate, @splat(std.math.inf(f32))), one + @as(Gate, @bitCast(bits)));
+    return @select(f32, g == g, d, g);
+}
+
 pub fn swiglu(gate: []f32, up: []const f32) void {
-    for (gate, up) |*g, u| g.* = g.* / (1 + @exp(-g.*)) * u;
+    const n = gate_lanes;
+    var i: usize = 0;
+    while (i + n <= gate.len) : (i += n) {
+        const g: Gate = gate[i..][0..n].*;
+        const u: Gate = up[i..][0..n].*;
+        gate[i..][0..n].* = g / gateDenominator(g) * u;
+    }
+    for (gate[i..], up[i..]) |*g, u| g.* = g.* / (1 + @exp(-g.*)) * u;
 }
 
 pub const Mode = q4.Mode;
@@ -329,6 +365,31 @@ fn dispatch(p: *Pool, jobs: []const Job) void {
     var left = active;
     p.work(0);
     while (left != 0) left = p.awaitChange(&p.pending, left);
+}
+
+test "SwiGLU matches scalar exp at reduction boundaries, outliers and tails" {
+    var rng = std.Random.DefaultPrng.init(52);
+    var gate: [67]f32 = undefined;
+    var up: [67]f32 = undefined;
+    var want: [67]f32 = undefined;
+    for (0..256) |_| {
+        for (&gate, &up) |*g, *u| {
+            g.* = (rng.random().float(f32) - 0.5) * 32;
+            u.* = rng.random().float(f32) - 0.5;
+        }
+        for ([_]f32{ 0x1p-13, std.math.ln2 / 2.0, 1.5 * std.math.ln2, 80 }, 0..) |v, i| {
+            gate[i] = v;
+            gate[4 + i] = -v;
+        }
+        gate[16] = 100;
+        gate[17] = -100;
+        gate[18] = -128.0 * std.math.ln2;
+        gate[19] = 18;
+        gate[20] = -0.00007;
+        for (&gate, &up, &want) |g, u, *y| y.* = g / (1 + @exp(-g)) * u;
+        swiglu(&gate, &up);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&gate));
+    }
 }
 
 test "a streamed up slab only gates its own rows including a short last job" {
