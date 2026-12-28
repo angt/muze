@@ -5,6 +5,7 @@ const L = @import("layout.zig");
 const q4 = @import("q4.zig");
 const Pool = @import("pool.zig");
 const Cache = @This();
+const Tree = @import("tree.zig");
 const Vec = @Vector(16, f32);
 const Head = [L.d]f32;
 pub const Query = [L.q]f32;
@@ -268,6 +269,7 @@ pub fn Heads(comptime heads: usize) type {
     };
 }
 pool: ?*Pool = null,
+tree: ?Tree = null,
 local: []Local,
 global: []Global,
 spill: ?Io.File = null,
@@ -315,11 +317,29 @@ pub fn deinit(c: *Cache) void {
     if (c.spill) |file| file.close(c.io);
 }
 
+// Fall back to the ordinary chain before touching spilled KV.
+pub fn isResident(c: *const Cache, end: usize) bool {
+    return end <= c.global.len / 13;
+}
+
+pub fn move(c: *Cache, src: usize, dst: usize) void {
+    std.debug.assert(dst < src and c.isResident(src + 1));
+    const ring = c.local.len / 39;
+    for (0..39) |l| c.local[l * ring + dst % ring] = c.local[l * ring + src % ring];
+    const keep = c.global.len / 13;
+    for (0..13) |l| c.global[l * keep + dst] = c.global[l * keep + src];
+}
+
 // A job owns a disjoint group of query heads. Decode each KV head once
 // for up to four positions, preserving each query's original time order.
 pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comptime T: type, items: []const T, pos: usize, q: []Query, gate: []const Query, saved: []Heads(heads)) void {
+    sweepRows(heads, transpose, pool, T, items, pos, q, gate, saved, null);
+}
+
+fn sweepRows(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comptime T: type, items: []const T, pos: usize, q: []Query, gate: []const Query, saved: []Heads(heads), tree: ?*const Tree) void {
     const groups = 32 / heads;
     const Span = struct {
+        tree: ?*const Tree,
         kv: []const T,
         saved: []Heads(heads),
 
@@ -332,8 +352,10 @@ pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
             const first = tile * L.q + (i % groups) * n;
             const base = (i % groups) / (groups / 2) * L.d;
             const start = j.block + tile;
-            const oldest = if (T == Local) start + 1 -| L.window else 0;
-            const end = if (T == Local) start + size else @min(start + size, kv.len);
+            const rows = j.out.len / L.q;
+            const first_all = if (span.tree != null) j.block + rows else start + 1;
+            const oldest = if (T == Local) first_all -| L.window else 0;
+            const end = if (span.tree != null) j.block else if (T == Local) start + size else @min(start + size, kv.len);
             var scratch: [4]Heads(heads) = undefined;
             const offset = tile * groups + (i % groups) * size;
             const state = if (span.saved.len == 0) scratch[0..size] else span.saved[offset..][0..size];
@@ -342,6 +364,17 @@ pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
             if (transpose) for (qt[0..size], 0..) |*m, b| {
                 for (0..L.d) |d| {
                     inline for (0..heads) |h| m[d][h] = j.out[first + b * L.q + h * L.d + d];
+                }
+            };
+            // Only the first few local keys can expire on one path but not another.
+            if (T == Local) if (span.tree) |paths| {
+                for (j.block + 1 -| L.window..oldest) |t| {
+                    var p: Pair(L.d) = undefined;
+                    kv[t % kv.len].unpack(base, &p);
+                    for (0..size) |b| {
+                        if (t + L.window <= j.block + paths.depth(tile + b)) continue;
+                        if (transpose) state[b].across(&qt[b], &p) else state[b].add(j.out[first + b * L.q ..][0..n], &p);
+                    }
                 }
             };
             var index: usize = if (T == Local) oldest % kv.len else oldest;
@@ -374,13 +407,24 @@ pub fn sweep(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
                 }
                 t += 1;
             }
+            // The common history above needs no mask. Only fresh rows can be siblings.
+            if (span.tree) |paths| {
+                for (0..tile + size) |key| {
+                    var p: Pair(L.d) = undefined;
+                    kv[if (T == Local) (j.block + key) % kv.len else j.block + key].unpack(base, &p);
+                    for (0..size) |b| {
+                        if (!paths.sees(tile + b, key)) continue;
+                        if (transpose) state[b].across(&qt[b], &p) else state[b].add(j.out[first + b * L.q ..][0..n], &p);
+                    }
+                }
+            }
             if (j.vectors.len != 0) for (state, 0..) |*a, b| {
                 const off = first + b * L.q;
                 a.finish(j.out[off..][0..n], j.vectors[off..][0..n]);
             };
         }
     };
-    const span = Span{ .kv = items, .saved = saved };
+    const span = Span{ .kv = items, .saved = saved, .tree = tree };
     const job: Pool.Job = .{
         .data = std.mem.asBytes(&span),
         .block = pos,
@@ -460,7 +504,7 @@ pub fn attendLocal(c: *Cache, comptime heads: usize, comptime transpose: bool, l
                 y.* = bf(b);
             }
         }
-        sweep(heads, transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{});
+        sweepRows(heads, transpose, c.pool, Local, ring, pos + start, q[start..end], gate[start..end], &.{}, if (c.tree) |*t| t else null);
     }
 }
 
@@ -469,7 +513,7 @@ pub fn attendGlobal(c: *Cache, comptime p: anytype, layer: usize, pos: usize, q:
     if (pos + q.len > keep) return c.spilled(p, layer, pos, q, k, v, gate);
     const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
     for (memory[pos..], k, v) |*dst, *key, *value| dst.* = Global.init(key, value);
-    sweep(p.heads, p.transpose, c.pool, Global, memory, pos, q, gate, &.{});
+    sweepRows(p.heads, p.transpose, c.pool, Global, memory, pos, q, gate, &.{}, if (c.tree) |*t| t else null);
 }
 
 // Read the prefix once per block. All queries see the old history. Each
@@ -791,4 +835,81 @@ test "staging sixteen local positions preserves the entire first window and the 
     v[15][0] = 8192;
     try c.applyBatch(0, L.window, &r, q, &k, &v, gates);
     for (q, 0..) |*row, i| try std.testing.expectEqual(@as(f32, if (i == 0) 1 else if (i >= 15) 2 else 0), row[0]);
+}
+
+test "tree attention matches each standalone path across the sliding window" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var gen = std.Random.DefaultPrng.init(37);
+    const random = gen.random();
+    const parents = [_]usize{ 0, 0, 0, 1, 2, 0, 4, 6, 2, 1, 9, 10, 5, 12, 8, 7 };
+    var tree: Tree = .{};
+    for (1..parents.len) |i| {
+        tree.paths[i] = tree.paths[parents[i]] | (@as(u16, 1) << @intCast(i));
+    }
+    const input = try a.alloc(Query, parents.len);
+    const gate = try a.alloc(Query, parents.len);
+    const expected = try a.alloc(Query, parents.len);
+    const got = try a.alloc(Query, parents.len);
+    for (input, gate) |*q, *g| for (q, g) |*x, *y| {
+        x.* = random.float(f32) - 0.5;
+        y.* = random.float(f32) - 0.5;
+    };
+    inline for (.{ Local, Global }) |T| {
+        const capacity = L.window + 32;
+        const slots = if (T == Local) L.window + 15 else capacity;
+        const cache = try a.alloc(T, slots);
+        for (cache) |*p| {
+            var k: KV = undefined;
+            var v: KV = undefined;
+            for (&k, &v) |*x, *y| {
+                x.* = random.float(f32) - 0.5;
+                y.* = random.float(f32) - 0.5;
+            }
+            if (T == Global) {
+                p.* = Global.init(&k, &v);
+            } else for (&p.k, &p.v, k, v) |*x, *y, kj, vj| {
+                x.* = bf(kj);
+                y.* = bf(vj);
+            }
+        }
+        // A group of four must never cross from shared keys into sibling rows.
+        // Build each reference path one key at a time without the batched sweep.
+        for ([_]usize{ 0, 3, 4, 5, L.window - 2, L.window + 13, L.window + 16 }) |pos| {
+            for (0..parents.len) |row| {
+                var buf: [parents.len]usize = undefined;
+                var at = buf.len;
+                var p = row;
+                while (true) : (p = parents[p]) {
+                    at -= 1;
+                    buf[at] = p;
+                    if (p == 0) break;
+                }
+                const path = buf[at..];
+                var state: Attention = .{};
+                const first = if (T == Local) pos + path.len -| L.window else 0;
+                for (first..pos + path.len) |i| {
+                    const key = if (i < pos) i else pos + path[i - pos];
+                    const item = &cache[key % slots];
+                    var pair: Pair(L.kv) = undefined;
+                    if (T == Global) {
+                        item.unpack(0, &pair);
+                    } else for (&pair.k, &pair.v, item.k, item.v) |*k, *v, x, y| {
+                        k.* = fromBf(x);
+                        v.* = fromBf(y);
+                    }
+                    state.add(&input[row], &pair);
+                }
+                state.finish(&expected[row], &gate[row]);
+            }
+            inline for (.{ true, false }) |transpose| {
+                for ([_]usize{ 3, 5, 8, 12, 16 }) |n| {
+                    @memcpy(got, input);
+                    sweepRows(4, transpose, null, T, cache, pos, got[0..n], gate[0..n], &.{}, &tree);
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[0..n]), std.mem.sliceAsBytes(got[0..n]));
+                }
+            }
+        }
+    }
 }

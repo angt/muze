@@ -290,6 +290,8 @@ const Target = struct {
 const Session = struct {
     lookup: ?usize,
     draft: usize = 0,
+    branches: usize = 0,
+    side_paths: usize = 0,
     draft_ns: u64 = 0,
     draft_head_ns: u64 = 0,
     target_head_ns: u64 = 0,
@@ -749,6 +751,7 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
             number(draws) / passes,     number(s.decode.ns) / unit, number(s.draft_ns) / unit,
             number(s.record_ns) / unit, number(s.verify_ns) / unit,
         });
+        if (s.branches != 0) try w.print("Tree   {d} branched passes   {d} side paths committed\n", .{ s.branches, s.side_paths });
         if (s.profile == null) try w.print("Head per pass   {d:.2} ms draft   {d:.2} ms target\n", .{
             number(s.draft_head_ns) / unit, number(s.target_head_ns) / unit,
         });

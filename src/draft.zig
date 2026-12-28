@@ -8,6 +8,7 @@ const L = @import("layout.zig");
 const A = @import("attention.zig");
 const Pool = @import("pool.zig");
 const Sampler = @import("sampler.zig");
+const Tree = @import("tree.zig");
 const Draft = @This();
 const h = L.h;
 const f = L.f;
@@ -434,12 +435,17 @@ fn attention(d: *Draft, e: *E, l: usize, n: usize) void {
 
 // The assistant reranks its 16 raw head candidates using its transition
 // correction. Its draws share the target's position and token keys.
-fn select(d: *Draft, sampler: Sampler, position: usize, top: []const Sampler.Entry, hidden: *const [rank]f32, prev: u32) u32 {
+fn rerank(d: *Draft, top: []const Sampler.Entry, hidden: *const [rank]f32, prev: u32) [16]Sampler.Entry {
     var candidates: [16]Sampler.Entry = undefined;
     for (&candidates, top) |*e, v| {
         e.* = v;
         for (hidden, &d.data.shared.previous[prev], &d.data.shared.successor[v.id]) |x, a, b| e.raw += x * A.fromBf(le(a)) * A.fromBf(le(b));
     }
+    return candidates;
+}
+
+fn select(sampler: Sampler, position: usize, row: [16]Sampler.Entry) u32 {
+    var candidates = row;
     if (sampler.seed == null) return std.sort.min(Sampler.Entry, &candidates, {}, Sampler.Entry.better).?.id;
     std.mem.sortUnstable(Sampler.Entry, &candidates, {}, Sampler.Entry.better);
     return sampler.propose(position, &candidates).id;
@@ -481,9 +487,22 @@ pub fn propose(d: *Draft, e: *E, ids: []u32, emitted: usize) !void {
     linear(&e.pool, &d.data.shared.projection, e.block.x[1..], d.projected, n - 1);
     e.lap(.transition);
     try e.vocabulary(n - 1, 16);
-    for (1..n) |i| {
+    if (n >= 3 and e.cache.isResident(e.pos + n)) {
+        // Several parents may share the same next depth. Merge each head
+        // shortlist at most once and only when a path actually needs it.
+        var lists: [15]?*const [16]Sampler.Entry = @splat(null);
+        var b: Tree.Builder = .{};
+        for (1..n) |i| {
+            const depth = b.tree.depth(i - 1);
+            if (lists[depth] == null) lists[depth] = (try e.takeRow(n - 1, depth)).items[0..16];
+            const row = d.rerank(lists[depth].?, &d.projected[depth], ids[i - 1]);
+            ids[i] = b.append(i, e.sampler, emitted + depth, row);
+        }
+        if (b.branched) e.cache.tree = b.tree;
+    } else for (1..n) |i| {
         const top = try e.takeRow(n - 1, i - 1);
-        ids[i] = d.select(e.sampler, emitted + i - 1, top.items[0..16], &d.projected[i - 1], ids[i - 1]);
+        const row = d.rerank(top.items[0..16], &d.projected[i - 1], ids[i - 1]);
+        ids[i] = select(e.sampler, emitted + i - 1, row);
     }
     e.lap(.rerank);
 }

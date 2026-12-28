@@ -232,7 +232,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
             const engine = input.engine;
             if (engine.weights.mapping != null) engine.weights.mappedEmbed(input.ids[b], &engine.block.x[b]);
             Cache.norm(&engine.block.x[b], null, 1e-5, 1);
-            engine.block.rope[b] = Cache.Rope.init(engine.pos + b);
+            engine.block.rope[b] = Cache.Rope.init(engine.pos + if (engine.cache.tree) |*t| t.depth(b) else b);
         }
     };
     if (e.weights.mapping != null) {
@@ -284,6 +284,22 @@ pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
     e.lap(.head);
 }
 
+// Parents precede children, so moving a path left cannot clobber a later source.
+pub fn compact(e: *Engine, start: usize, leaf: usize) void {
+    const tree = &e.cache.tree.?;
+    var dst: usize = 0;
+    for (0..leaf + 1) |src| {
+        if (!tree.sees(leaf, src)) continue;
+        if (src != dst) {
+            e.cache.move(start + src, start + dst);
+            e.features[dst] = e.features[src];
+            e.block.rope[dst] = e.block.rope[src];
+        }
+        dst += 1;
+    }
+    std.debug.assert(start + dst == e.pos);
+}
+
 // Consume each row at most once. Rejected suffixes never need a merge.
 pub fn takeRow(e: *Engine, n: usize, b: usize) !*Sampler.Top {
     return mergeRow(e.partial[0 .. n * headWorkers(n)], n, b);
@@ -321,4 +337,35 @@ test "long cold prompts amortize reads while mapped prompts use the tuned batch"
     try std.testing.expectEqual(512, promptBatch(0, false, 10 << 30));
     try std.testing.expectEqual(512, promptBatch(Weights.scan_bytes, false, 10 << 30));
     try std.testing.expectEqual(128, promptBatch(0, true, 1 << 30));
+}
+
+test "tree commits the same path in each KV ring, feature tap and rotary position" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = L.window + 13;
+    var e: Engine = undefined;
+    e.cache = try Cache.init(a, std.testing.io, start + 5, Cache.globalBytes(start + 5));
+    defer e.cache.deinit();
+    e.features = try a.alloc(Feature, 5);
+    e.block.rope = try a.alloc(Cache.Rope, 5);
+    e.cache.tree = .{};
+    e.cache.tree.?.paths[0..5].* = .{ 1, 3, 5, 11, 21 };
+    const ring = e.cache.local.len / 39;
+    const keep = e.cache.global.len / 13;
+    for (0..5) |i| {
+        const x: f32 = @floatFromInt(i + 1);
+        e.features[i] = @splat(@splat(x));
+        e.block.rope[i] = Cache.Rope.init(start + e.cache.tree.?.depth(i));
+        for (0..39) |l| e.cache.local[l * ring + (start + i) % ring] = .{ .k = @splat(@intCast(i)), .v = @splat(@intCast(i + 1)) };
+        for (0..13) |l| @memset(std.mem.asBytes(&e.cache.global[l * keep + start + i]), @intCast(i));
+    }
+    e.pos = start + 3;
+    e.compact(start, 4);
+    for ([_]u8{ 0, 2, 4 }, 0..) |src, i| {
+        for (0..39) |l| try std.testing.expectEqual(@as(u16, src), e.cache.local[l * ring + (start + i) % ring].k[0]);
+        for (0..13) |l| try std.testing.expectEqual(src, std.mem.asBytes(&e.cache.global[l * keep + start + i])[0]);
+        for (e.features[i]) |state| try std.testing.expectEqual(@as(f32, @floatFromInt(src + 1)), state[0]);
+        try std.testing.expectEqualDeep(Cache.Rope.init(start + i), e.block.rope[i]);
+    }
 }

@@ -134,6 +134,12 @@ pub fn pick(s: Sampler, pos: usize, list: []const Entry) Entry {
     return race(seed, pos, list[0..count], weights[0..count]);
 }
 
+pub fn uniform(seed: u64, pos: usize, id: u32) f64 {
+    const key = @as(u64, pos) << 32 | id;
+    var random = std.Random.SplitMix64.init(seed ^ key);
+    return (@as(f64, @floatFromInt(random.next() >> 12)) + 0.5) * 0x1p-52;
+}
+
 // Exponential race, equivalent to Gumbel-max. Give each (position, id)
 // its own draw. Proposals and verification share these draws, and a
 // rejected suffix consumes no random state. Only target picks are emitted.
@@ -142,9 +148,7 @@ fn race(seed: u64, pos: usize, list: []const Entry, weights: []const f64) Entry 
     var winner: usize = 0;
     var best = std.math.inf(f64);
     for (list, weights, 0..) |e, weight, i| {
-        const key = @as(u64, pos) << 32 | e.id;
-        var random = std.Random.SplitMix64.init(seed ^ key);
-        const u = (@as(f64, @floatFromInt(random.next() >> 12)) + 0.5) * 0x1p-52;
+        const u = uniform(seed, pos, e.id);
         // -log(u) >= 1-u. Only possible winners need a log and division.
         if (1 - u > best * weight) continue;
         const time = -@log(u) / weight;

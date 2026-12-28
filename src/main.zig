@@ -266,10 +266,14 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
     const decode_start = if (o.verbose) Io.Timestamp.now(io, .awake) else undefined;
     outer: while (true) {
         var carry: ?u32 = null;
+        var row: usize = 0;
         for (0..available) |i| {
-            const selected = try e.draw(available, i, n);
+            const selected = try e.draw(available, row, n);
             const id = selected.id;
-            const matched = i + 1 < available and id == block[i + 1];
+            const next: ?usize = if (e.cache.tree) |*tree|
+                tree.child(row, block[0..available], id)
+            else if (i + 1 < available and id == block[i + 1]) i + 1 else null;
+            const matched = next != null;
             accepted += @intFromBool(matched);
             if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
             const stop = id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom);
@@ -295,6 +299,10 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
                     e.pos -= available - (i + 1);
                     if (draft) |d| {
                         const start = if (trace) |b| b.begin(&e, .record, i + 1) else undefined;
+                        if (row != i) {
+                            e.compact(e.pos - (i + 1), row);
+                            if (trace) |b| b.result.side_paths += 1;
+                        }
                         d.record(&e, i + 1);
                         if (trace) |b| _ = b.end(&e, .record, start);
                     }
@@ -302,7 +310,9 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
                 block[0] = id;
                 break;
             }
+            row = next.?;
         }
+        e.cache.tree = null;
         const left = o.count - n;
         const window = block[0..@min(width, left)];
         available = if (predictor) |p|
@@ -315,7 +325,10 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
             available = @min(o.width, left);
             const start = if (trace) |b| b.begin(&e, .draft, available) else undefined;
             try draft.?.propose(&e, block[0..available], n);
-            if (trace) |b| _ = b.end(&e, .draft, start);
+            if (trace) |b| {
+                if (e.cache.tree != null) b.result.branches += 1;
+                _ = b.end(&e, .draft, start);
+            }
         }
         proposed += available - 1;
         passes += 1;
