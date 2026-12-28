@@ -137,6 +137,7 @@ pub const Attention = Heads(32);
 pub fn Heads(comptime heads: usize) type {
     return struct {
         const Q = [heads * L.d]f32;
+        const scale = 1.0 / @sqrt(@as(f32, L.d));
         result: Q = @splat(0),
         high: [heads]f32 = @splat(-std.math.inf(f32)),
         mass: [heads]f32 = @splat(0),
@@ -146,16 +147,44 @@ pub fn Heads(comptime heads: usize) type {
             s.update(dotQ(q, p), &p.v);
         }
 
+        inline fn products(q: *const Head, k: *const Head) Vec {
+            var dot: Vec = @splat(0);
+            inline for (0..8) |j| {
+                dot = @mulAdd(Vec, q[j * 16 ..][0..16].*, k[j * 16 ..][0..16].*, dot);
+            }
+            return dot;
+        }
+
         inline fn dotQ(q: *const Q, p: anytype) V {
             var scores: [heads]f32 = undefined;
             inline for (0..heads) |h| {
                 const a = h * L.d;
                 const b = h / (q.len / p.k.len) * L.d;
-                var dot: Vec = @splat(0);
-                inline for (0..8) |j| {
-                    dot = @mulAdd(Vec, q[a + j * 16 ..][0..16].*, p.k[b + j * 16 ..][0..16].*, dot);
-                }
-                scores[h] = @reduce(.Add, dot) * (1.0 / @sqrt(@as(f32, L.d)));
+                const dot = products(q[a..][0..L.d], p.k[b..][0..L.d]);
+                scores[h] = @reduce(.Add, dot) * scale;
+            }
+            return scores;
+        }
+
+        const Four = @Vector(4, f32);
+        // A lane per key lets the four sums advance in dotQ's order.
+        fn dot4(q: *const Head, pairs: *const [4]Pair(L.d)) Four {
+            var dots: [4]Vec = undefined;
+            inline for (pairs, &dots) |*p, *d| d.* = products(q, &p.k);
+            var sum: Four = @splat(0);
+            inline for (0..16) |c| {
+                sum += @as(Four, .{ dots[0][c], dots[1][c], dots[2][c], dots[3][c] });
+            }
+            return sum * @as(Four, @splat(scale));
+        }
+
+        fn dot4Q(q: *const Q, pairs: *const [4]Pair(L.d)) [4]V {
+            var scores: [4]V = undefined;
+            // Keep one head live at a time when Vec spans several registers.
+            const mode = if (q4.width < @sizeOf(Vec)) .never_inline else .always_inline;
+            inline for (0..heads) |h| {
+                const dots = @call(mode, dot4, .{ q[h * L.d ..][0..L.d], pairs });
+                inline for (&scores, 0..) |*score, i| score.*[h] = dots[i];
             }
             return scores;
         }
@@ -176,7 +205,29 @@ pub fn Heads(comptime heads: usize) type {
             }
             var sum: V = @splat(0);
             inline for (sums) |partial| sum += partial;
-            return sum * @as(V, @splat(1.0 / @sqrt(@as(f32, L.d))));
+            return sum * @as(V, @splat(scale));
+        }
+
+        // Reuse each transposed query load for all four keys. Two lanes
+        // at a time bound the number of live accumulators.
+        fn dot4T(q: *const Transpose, pairs: *const [4]Pair(L.d)) [4]V {
+            const lanes = 2;
+            var scores: [4]V = @splat(@splat(0));
+            for (0..16 / lanes) |i| {
+                var partial: [4][lanes]V = @splat(@splat(@splat(0)));
+                for (0..8) |g| {
+                    inline for (0..lanes) |c| {
+                        const d = g * 16 + i * lanes + c;
+                        inline for (&partial, pairs) |*dots, *p|
+                            dots[c] = @mulAdd(V, q[d], @splat(p.k[d]), dots[c]);
+                    }
+                }
+                inline for (&scores, partial) |*score, dots| {
+                    inline for (dots) |dot| score.* += dot;
+                }
+            }
+            inline for (&scores) |*score| score.* *= @as(V, @splat(scale));
+            return scores;
         }
 
         // Softmax only needs nonpositive inputs. Clamp the tail (including
@@ -229,12 +280,9 @@ pub fn Heads(comptime heads: usize) type {
         // four successive FMAs. A new maximum needs the usual ordered rescaling.
         noinline fn add4(s: *@This(), comptime transpose: bool, q: anytype, pairs: *const [4]Pair(L.d)) void {
             const high: V = s.high;
+            const scores = if (transpose) dot4T(q, pairs) else dot4Q(q, pairs);
             var peak = high;
-            var scores: [4]V = undefined;
-            inline for (pairs, &scores) |*p, *score| {
-                score.* = if (transpose) dotT(q, p) else dotQ(q, p);
-                peak = @max(peak, score.*);
-            }
+            inline for (scores) |score| peak = @max(peak, score);
             if (@reduce(.Or, peak > high)) {
                 for (pairs, scores) |*p, score| s.update(score, &p.v);
                 return;
@@ -580,6 +628,32 @@ test "online softmax matches direct softmax when only some maxima change" {
     for (0..4) |h| {
         const got = state.result[h * L.d] / state.mass[h];
         try std.testing.expectApproxEqRel(sum[h] / mass[h], got, 1e-6);
+    }
+}
+
+test "four-key scores match each single key in both query layouts" {
+    var prng = std.Random.DefaultPrng.init(1234);
+    const rand = prng.random();
+    inline for (.{ 2, 4, 8 }) |heads| {
+        const H = Heads(heads);
+        var q: H.Q = undefined;
+        var qt: H.Transpose = undefined;
+        var pairs: [4]Pair(L.d) = undefined;
+        for (0..32) |_| {
+            for (&q) |*x| x.* = rand.float(f32) * 2 - 1;
+            for (&qt, 0..) |*row, d| {
+                inline for (0..heads) |h| row.*[h] = q[h * L.d + d];
+            }
+            for (&pairs) |*p| {
+                for (&p.k) |*x| x.* = rand.float(f32) * 2 - 1;
+            }
+            const a = H.dot4Q(&q, &pairs);
+            const b = H.dot4T(&qt, &pairs);
+            for (&pairs, a, b) |*p, x, y| {
+                try std.testing.expectEqual(H.dotQ(&q, p), x);
+                try std.testing.expectEqual(H.dotT(&qt, p), y);
+            }
+        }
     }
 }
 
