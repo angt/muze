@@ -143,6 +143,7 @@ const Plan = extern struct {
     verify: Schedule.Verify = @splat(.{}),
     down5_rows: u8 = 0,
     spins: u32 = Pool.default_spins,
+    spec_us: [Predictor.Spec.widths.len]u32 = @splat(0),
 
     fn teamSize(p: Plan) usize {
         var count = @max(p.decode.workers, p.prompt.workers);
@@ -211,6 +212,12 @@ const Plan = extern struct {
         return std.meta.eql(p.pairPick(), prior.pairPick()) and std.meta.eql(p.teams(), prior.teams());
     }
 
+    // A wider kernel can be faster. Only a partial table is invalid.
+    fn specReady(p: Plan) bool {
+        const s = p.spec_us;
+        return std.mem.allEqual(u32, &s, 0) or std.mem.findScalar(u32, &s, 0) == null;
+    }
+
     fn validKernel(p: Plan, j: Kernel, width: usize) bool {
         if (j.workers == 0) return std.meta.eql(j, Kernel{});
         if (!j.dot.supports(j.mode) or (j.mode == .planar) != (p.decode.mode == .planar)) return false;
@@ -235,7 +242,7 @@ const Plan = extern struct {
         return p.decode.valid(h) and p.prompt.valid(h) and p.pairPick().valid(h) and p.prompt.prefetch == 0 and
             p.decode.mode.mm8Tokens() == 0 and promptMode(p.prompt.mode, p.batch) and
             (p.decode.mode == .planar) == (p.prompt.mode == .planar) and
-            (p.calibrated() or std.meta.eql(p.verify_us, @as([2][2]u32, @splat(@splat(0))))) and
+            (p.calibrated() or std.meta.eql(p.verify_us, @as([2][2]u32, @splat(@splat(0))))) and p.specReady() and
             p.cutoff >= 2 and p.cutoff <= 17 and p.pin <= 1 and
             std.mem.findScalar(u16, &batches, p.batch) != null;
     }
@@ -779,6 +786,22 @@ const Graph = struct {
         std.debug.print("  graph {d} layers + head @{d}  single/pair {d}/{d} us\n", .{ L.layers, g.pos, single, pair });
     }
 
+    // Use the same layer cycle and share of the head for every width.
+    fn measureWidths(g: *Graph) void {
+        var samples: [Predictor.Spec.widths.len][5]i64 = undefined;
+        for (0..samples[0].len) |i| {
+            for (Predictor.Spec.widths, &samples) |n, *times| times[i] = g.run(n, cycle, cycle_rows);
+        }
+        for (&samples, &g.plan.spec_us) |*times, *cost| {
+            const us = median(times);
+            if (us <= 0) {
+                g.plan.spec_us = @splat(0);
+                return;
+            }
+            cost.* = std.math.lossyCast(u32, us * (L.layers / cycle));
+        }
+    }
+
     // Replay the same 512 positions whatever the chosen batch size.
     fn prefill(g: *Graph) i64 {
         const pos = g.pos;
@@ -845,6 +868,7 @@ fn tuneLookup(tests: *Paired, g: *Graph, prior: ?Plan) ![2][2]u32 {
         g.pos = pos;
         Graph.history(&g.cache);
         try g.audit();
+        if (pos == Predictor.contexts[0]) g.measureWidths();
     }
     for (Predictor.contexts, &result, 0..) |pos, *us, index| {
         g.pos = pos;
@@ -1412,7 +1436,7 @@ const Cache = extern struct {
     checksum: u64,
     plan: Plan,
 
-    const current = 9;
+    const current = 10;
 
     fn name(buf: *[32]u8, version: u8, machine: u64) []const u8 {
         return std.fmt.bufPrint(buf, "muze-v{d}-{x}", .{ version, machine }) catch unreachable;
@@ -1422,7 +1446,7 @@ const Cache = extern struct {
         var path: [32]u8 = undefined;
         var buf: [@sizeOf(Cache) + 1]u8 = undefined;
         // An incompatible experiment must not hide a valid older plan.
-        inline for (.{ current, 8, 7, 6, 5, 4, 3, 2, 1 }) |version| {
+        inline for (.{ current, 9, 8, 7, 6, 5, 4, 3, 2, 1 }) |version| {
             const data = dir.readFile(io, name(&path, version, machine), &buf) catch |err| switch (err) {
                 error.FileNotFound => "",
                 else => return err,
@@ -1446,7 +1470,7 @@ const Cache = extern struct {
 
     fn legacyWidths(comptime version: u8) []const usize {
         return switch (version) {
-            7, 8 => &.{ 4, 5, 6, 7, 8, 12, 16 },
+            7, 8, 9 => &.{ 4, 5, 6, 7, 8, 12, 16 },
             5, 6 => &.{ 4, 5, 6, 8, 12, 16 },
             4 => &.{ 4, 8, 12, 16 },
             else => &.{},
@@ -1468,6 +1492,7 @@ const Cache = extern struct {
                 profiles: [if (version >= 3) 3 else 0]Profile,
                 verify: [legacyWidths(version).len]Kernel,
                 down5_rows: if (version >= 8) u8 else void,
+                spins: if (version >= 9) u32 else void,
             },
         };
     }
@@ -1483,6 +1508,7 @@ const Cache = extern struct {
         var plan = Plan{ .decode = p.decode, .prompt = p.prompt, .pair = p.pair, .cutoff = p.cutoff, .pin = p.pin, .batch = p.batch, .verify_us = p.verify_us };
         if (version >= 3) plan.profiles = p.profiles;
         if (version >= 8) plan.down5_rows = p.down5_rows;
+        if (version >= 9) plan.spins = p.spins;
         for (p.verify, legacyWidths(version)) |job, n| {
             plan.verify[std.mem.findScalar(usize, &Schedule.widths, n).?] = job;
         }
@@ -1547,6 +1573,7 @@ pub fn checkConfig(comptime t: type) void {
         .verify = Schedule.verification(t),
         .down5_rows = t.down5_rows,
         .spins = t.spins,
+        .spec_us = t.spec_us,
         .profiles = .{ Profile.from(t.decode), Profile.from(t.pair), Profile.from(t.prompt) },
         .pin = @intFromBool(t.cores[0] != host.any),
         .pair = .{ .local = Heads.from(t.pair), .global = Heads.from(t.pair.global), .long = Heads.from(t.pair.long) },
@@ -1637,11 +1664,12 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
         \\pub const prefetch = {d};
         \\pub const spins = {d};
         \\pub const verify_us = [2][2]u32{{ .{{ {d}, {d} }}, .{{ {d}, {d} }} }};
+        \\pub const spec_us = [{d}]u32{{ {d}, {d}, {d}, {d}, {d} }};
         \\pub const cutoff = {d};
         \\pub const prefill = {d};
         \\pub const reader = {d};
         \\pub const cores = [_]u16{{
-    , .{ key, plan.id(0), h.page, h.ram, h.l1, h.l2, h.l3, slab, stripes, plan.decode.prefetch, plan.spins, plan.verify_us[0][0], plan.verify_us[0][1], plan.verify_us[1][0], plan.verify_us[1][1], plan.cutoff, plan.batch, reader });
+    , .{ key, plan.id(0), h.page, h.ram, h.l1, h.l2, h.l3, slab, stripes, plan.decode.prefetch, plan.spins, plan.verify_us[0][0], plan.verify_us[0][1], plan.verify_us[1][0], plan.verify_us[1][1], plan.spec_us.len, plan.spec_us[0], plan.spec_us[1], plan.spec_us[2], plan.spec_us[3], plan.spec_us[4], plan.cutoff, plan.batch, reader });
     for (h.cores[0..workers], 0..) |id, i| try w.writer.print("{d},", .{if (i == 0 and plan.pin == 0) host.any else id});
     try w.writer.writeAll("};\n");
     try w.writer.writeAll(
@@ -1658,6 +1686,7 @@ pub fn configure(init: std.process.Init, comptime frozen: bool) !void {
     const affinity = if (h.cores[0] == host.any) "" else if (plan.pin == 1) "  main pinned" else "  main unpinned";
     std.debug.print("plan {x}  MUSE15Q{d}  prefill {d}  switch at {d} tokens  prefetch {d}  spins {d}{s}\n", .{ plan.id(0), @as(u8, @intFromBool(stripes)) + 1, plan.batch, plan.cutoff, plan.decode.prefetch, plan.spins, affinity });
     std.debug.print("lookup  single/pair {d}/{d} us at 256, {d}/{d} us at 32K\n", .{ plan.verify_us[0][0], plan.verify_us[0][1], plan.verify_us[1][0], plan.verify_us[1][1] });
+    std.debug.print("spec    1/2/4/8/16  {d}/{d}/{d}/{d}/{d} us\n", .{ plan.spec_us[0], plan.spec_us[1], plan.spec_us[2], plan.spec_us[3], plan.spec_us[4] });
     std.debug.print(phase_header, .{});
     try plan.decode.emit(&w.writer, "decode", plan.profiles[0]);
     try plan.pairPick().emit(&w.writer, "pair", plan.profiles[1]);
@@ -1846,8 +1875,8 @@ test "cache migration preserves verification kernels by width and ignores incomp
     const eight = Kernel{ .dot = .simd, .mode = .stripe4, .workers = 2, .rows = 32 };
     const machine = 0x22;
     const incompatible: [@sizeOf(Cache) + 1]u8 = @splat(0);
-    try tmp.dir.writeFile(io, .{ .sub_path = "muze-v9-22", .data = &incompatible });
-    inline for (.{ 4, 5, 6, 7, 8 }) |version| {
+    try tmp.dir.writeFile(io, .{ .sub_path = "muze-v10-22", .data = &incompatible });
+    inline for (.{ 4, 5, 6, 7, 8, 9 }) |version| {
         const five = Kernel{ .dot = .simd, .mode = .tile5, .workers = 2, .rows = 64 };
         var old = Cache.Legacy(version){ .source = 12, .checksum = 0, .plan = .{
             .decode = p.decode,
@@ -1859,9 +1888,10 @@ test "cache migration preserves verification kernels by width and ignores incomp
             .verify_us = p.verify_us,
             .profiles = p.profiles,
             .down5_rows = if (version >= 8) 32 else {},
+            .spins = if (version >= 9) 4096 else {},
             .verify = switch (version) {
                 4 => .{ .{}, eight, .{}, .{} },
-                7, 8 => .{ .{}, five, .{}, .{}, eight, .{}, .{} },
+                7, 8, 9 => .{ .{}, five, .{}, .{}, eight, .{}, .{} },
                 else => .{ .{}, five, .{}, eight, .{}, .{} },
             },
         } };
@@ -1873,6 +1903,7 @@ test "cache migration preserves verification kernels by width and ignores incomp
         const saved = (try Cache.load(tmp.dir, io, &h, machine)).?;
         var expected = p;
         if (version >= 8) expected.down5_rows = 32;
+        if (version >= 9) expected.spins = 4096;
         if (version != 4) expected.verify[std.mem.findScalar(usize, &Schedule.widths, 5).?] = five;
         expected.verify[std.mem.findScalar(usize, &Schedule.widths, 8).?] = eight;
         try std.testing.expectEqualDeep(expected, saved.plan);
@@ -1892,6 +1923,21 @@ test "spin counts affect plan identity and lookup calibration" {
     }
     p.spins = 1;
     try std.testing.expect(!p.valid(&h));
+}
+
+test "speculation costs must be complete but faster wide kernels are valid" {
+    const h = Host{ .performance = 2, .page = 4096 };
+    const plan = Plan.initial(&h);
+    var p = plan;
+    try std.testing.expect(p.specReady() and p.valid(&h));
+    p.spec_us = .{ 265, 297, 330, 606, 847 };
+    try std.testing.expect(p.specReady() and p.valid(&h) and p.id(0) != plan.id(0));
+    p.spec_us[2] = 290;
+    try std.testing.expect(p.specReady() and p.valid(&h));
+    p.spec_us = .{ 265, 0, 0, 0, 0 };
+    try std.testing.expect(!p.specReady() and !p.valid(&h));
+    p.spec_us = .{ 0, 297, 0, 0, 0 };
+    try std.testing.expect(!p.specReady() and !p.valid(&h));
 }
 
 test "lookup timing reuse follows the kernels for one and two tokens" {

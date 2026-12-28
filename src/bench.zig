@@ -107,7 +107,8 @@ const Settings = struct {
     fn session(s: Settings, i: usize) Session {
         if (s.mode == .check) {
             if (i % 2 == 0) return .{ .lookup = 0 };
-            if (s.draft == 0) return .{ .lookup = 2 };
+            // Still exercise speculation when this build has no calibration.
+            if (s.draft == 0 and tune.verify_us[0][0] == 0) return .{ .lookup = 2 };
         }
         return .{ .lookup = s.lookup, .draft = s.draft };
     }
@@ -487,7 +488,10 @@ const Report = struct {
         }
         for (r.sessions, 0..) |s, i| {
             const expected = r.settings.session(i);
-            if (s.lookup != expected.lookup or s.draft != expected.draft or s.ids.len == 0 or s.ids.len > r.settings.count or
+            // Earlier checks forced pairs for the second session.
+            const plain = r.settings.mode == .check and r.settings.draft == 0 and i % 2 == 1;
+            const valid_lookup = if (plain) s.lookup == null or s.lookup == 2 else s.lookup == expected.lookup;
+            if (!valid_lookup or s.draft != expected.draft or s.ids.len == 0 or s.ids.len > r.settings.count or
                 s.prompt.ns == 0 or s.decode.ns == 0) return error.InvalidReport;
         }
         return r;
@@ -857,7 +861,7 @@ fn chat(a: std.mem.Allocator, io: Io, r: *Report, model: Str, base: ?Report, w: 
     if (w) |out| {
         if (check) {
             try out.writeAll("First logits, IDs and text match.\n");
-            if (results[1].proposed == 0) try out.writeAll("Stopped before speculation could be tried.\n");
+            if (results[1].proposed == 0) try out.writeAll("No speculative tokens were proposed in the first check.\n");
         } else if (s.runs > 1) {
             try out.print("\nSustained decode across {d} sessions   {d:.2} tok/s\n", .{ s.runs, pooled(results) });
         }
@@ -935,6 +939,9 @@ test "bench is offline by default and separates chat from kernel options" {
     const draft = try parse(a, &.{ "check", "--draft", "8", "--lookup", "2" });
     try std.testing.expect(draft.settings.session(0).lookup == 0 and draft.settings.session(0).draft == 0);
     try std.testing.expect(draft.settings.session(1).lookup == 2 and draft.settings.session(1).draft == 8);
+    const plain = try parse(a, &.{ "check", "-n", "8" });
+    try std.testing.expect(plain.settings.session(0).lookup == 0);
+    try std.testing.expectEqual(if (tune.verify_us[0][0] == 0) @as(?usize, 2) else null, plain.settings.session(1).lookup);
     try std.testing.expectError(error.BadBlockSize, parse(a, &.{ "chat", "--draft", "17" }));
     try std.testing.expectError(error.BadBlockSize, parse(a, &.{ "check", "--draft", "0" }));
     try std.testing.expectError(error.ModelOption, parse(a, &.{ "--draft", "8" }));
@@ -1040,6 +1047,22 @@ test "bench reports round trip and reject changed hosts and empty samples" {
     ns[0] = 0;
     const invalid = try std.json.Stringify.valueAlloc(a, r, .{});
     try std.testing.expectError(error.InvalidReport, Report.parseReport(a, invalid, r.host_id, null));
+}
+
+test "plain check reports accept pairs and auto but require a serial baseline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const settings = (try parse(a, &.{"check"})).settings;
+    const row = Session{ .lookup = 0, .ids = &.{1}, .prompt = .{ .ns = 1 }, .decode = .{ .ns = 1 } };
+    var rows = [_]Session{ row, row };
+    const r = Report{ .version = 1, .host_id = 42, .settings = settings, .sessions = &rows };
+    for ([_]?usize{ 2, null }) |mode| {
+        rows[1].lookup = mode;
+        _ = try Report.parseReport(a, try std.json.Stringify.valueAlloc(a, r, .{}), 42, null);
+    }
+    rows[0].lookup = 2;
+    try std.testing.expectError(error.InvalidReport, Report.parseReport(a, try std.json.Stringify.valueAlloc(a, r, .{}), 42, null));
 }
 
 test "save a draft baseline across buffer boundaries without overwriting a report" {

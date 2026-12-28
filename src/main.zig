@@ -205,9 +205,12 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         p.* = .{ .space = t.ranks.get(" ") orelse return error.InvalidTokenizer };
         for (ids) |id| p.push(id);
     }
-    const history = if (width >= 2 and predictor == null) try a.alloc(u32, capacity) else null;
+    const auto = o.lookup == null and predictor != null;
+    const wide = auto and tune.spec_us[0] != 0;
+    const lookup_limit = if (wide) Predictor.Spec.max_width else width;
+    const history = if (wide or (width >= 2 and predictor == null)) try a.alloc(u32, capacity) else null;
     if (history) |h| @memcpy(h[0..ids.len], ids);
-    try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, width), draft != null);
+    try e.init(a, io, file, head, ids.len, capacity, ram -| extra, @max(o.width, lookup_limit), draft != null);
     defer e.deinit();
     if (o.ram == null) e.weights.automatic = .{ .allocator = a, .fixed = Engine.kvBytes(capacity) + extra };
     if (!o.greedy) e.sampler.seed = o.seed orelse blk: {
@@ -259,7 +262,7 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
     var accepted: usize = 0;
     var passes: usize = 0;
     var available: usize = 1;
-    const auto = o.lookup == null and predictor != null;
+    var spec: Predictor.Spec = .{};
     var timing: Predictor.Timing = .{};
     const reads = e.weights.read_bytes;
     const faults = if (o.verbose) host.pageIns() else 0;
@@ -275,6 +278,7 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
             else if (i + 1 < available and id == block[i + 1]) i + 1 else null;
             const matched = next != null;
             accepted += @intFromBool(matched);
+            if (wide) spec.observe(id, block[i + 1 .. available]);
             if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
             const stop = id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom);
             if (trace) |b| {
@@ -314,13 +318,12 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         }
         e.cache.tree = null;
         const left = o.count - n;
-        const window = block[0..@min(width, left)];
-        available = if (predictor) |p|
-            p.propose(window, carry, if (auto) timing.price(tune.verify_us, e.pos) else null)
-        else if (history) |h|
-            lookup(h[0 .. ids.len + n], window)
-        else
-            1;
+        const window = block[0..@min(lookup_limit, left)];
+        available = if (history) |h| lookup(h[0 .. ids.len + n], window) else 1;
+        if (wide) available = spec.select(tune.spec_us, window[0..available]);
+        if (available == 1) {
+            if (predictor) |p| available = p.propose(window, carry, if (auto) timing.price(tune.verify_us, e.pos) else null);
+        }
         if (available == 1 and left > 1 and draft != null) {
             available = @min(o.width, left);
             const start = if (trace) |b| b.begin(&e, .draft, available) else undefined;

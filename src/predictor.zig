@@ -141,7 +141,8 @@ pub const Timing = struct {
             t.pairs = 0;
             t.singles += 1;
             if (t.singles == 32) t.pair = .{};
-        } else {
+        } else if (n == 2) {
+            // Wider blocks are priced by Spec, not by the pair premium.
             t.pair.add(elapsed);
             t.singles = 0;
             t.pairs += 1;
@@ -172,6 +173,116 @@ pub const Timing = struct {
         return @intCast(((pair -| single) * 1000 + single - 1) / single);
     }
 };
+
+// A wider block costs one pass and saves one pass per accepted proposal.
+// Choose the width whose measured pass cost leaves the most tokens per
+// millisecond at the recent hit rate. Widths match the tuned cost table.
+pub const Spec = struct {
+    pub const widths = [_]usize{ 1, 2, 4, 8, 16 };
+    pub const max_width = widths[widths.len - 1];
+    pub const samples = 256;
+
+    hits: u32 = 0,
+    trials: u32 = 0,
+    pending: ?u32 = null,
+
+    // Score the first repeat even when we decline to verify it. A later
+    // pair proposal may overwrite the block before the next draw.
+    pub fn select(s: *Spec, costs: [widths.len]u32, block: []const u32) usize {
+        s.pending = if (block.len > 1) block[1] else null;
+        return if (s.pending != null) s.width(costs, block.len) else 1;
+    }
+
+    pub fn observe(s: *Spec, id: u32, proposals: []const u32) void {
+        const guess = s.pending orelse return;
+        const hit = id == guess;
+        s.add(hit);
+        s.pending = if (hit and proposals.len > 1) proposals[1] else null;
+    }
+
+    pub fn add(s: *Spec, hit: bool) void {
+        s.hits += @intFromBool(hit);
+        s.trials += 1;
+        if (s.trials >= samples) {
+            s.hits = (s.hits + 1) / 2;
+            s.trials = (s.trials + 1) / 2;
+        }
+    }
+
+    // One miss and one hit before any evidence: start near a pair.
+    pub fn rate(s: Spec) f64 {
+        return (@as(f64, @floatFromInt(s.hits)) + 1) / (@as(f64, @floatFromInt(s.trials)) + 2);
+    }
+
+    // A pass commits its own draw and then every proposal that matches, so
+    // the expected number of committed tokens is 1 + p + p^2 + ... over k.
+    pub fn width(s: Spec, costs: [widths.len]u32, cap: usize) usize {
+        const p = s.rate();
+        var best: usize = 1;
+        var best_rate: f64 = 0;
+        for (widths, costs) |k, cost| {
+            if (cost == 0 or k > cap) continue;
+            var expected: f64 = 1;
+            var term: f64 = 1;
+            for (1..k) |_| {
+                term *= p;
+                expected += term;
+            }
+            const gain = expected / @as(f64, @floatFromInt(cost));
+            if (gain > best_rate) {
+                best_rate = gain;
+                best = k;
+            }
+        }
+        return best;
+    }
+};
+
+test "skipped repeats can recover and only reached guesses count" {
+    const costs = [5]u32{ 265, 297, 330, 606, 847 };
+    var s: Spec = .{};
+    const block = [_]u32{ 1, 2, 3, 4, 5 };
+    for (0..7) |_| {
+        const n = s.select(costs, &block);
+        s.observe(99, block[1..n]);
+    }
+    try std.testing.expectEqual(1, s.select(costs, &block));
+    s.observe(2, &.{});
+    try std.testing.expectEqual(2, s.select(costs, &block));
+    s.observe(2, block[1..2]);
+    s.observe(99, &.{});
+    try std.testing.expectEqual(2, s.hits);
+    try std.testing.expectEqual(9, s.trials);
+
+    s = .{ .hits = 64, .trials = 64 };
+    try std.testing.expectEqual(4, s.select(costs, &block));
+    s.observe(2, block[1..4]);
+    s.observe(99, block[2..4]);
+    try std.testing.expectEqual(65, s.hits);
+    try std.testing.expectEqual(66, s.trials);
+    try std.testing.expect(s.pending == null);
+}
+
+test "speculation width follows the measured pass cost and hit rate" {
+    const costs = [5]u32{ 265, 297, 330, 606, 847 };
+    var s: Spec = .{};
+    try std.testing.expectEqual(4, s.width(costs, 16));
+    for (0..8) |_| s.add(true);
+    try std.testing.expectEqual(4, s.width(costs, 16));
+    for (0..20) |_| s.add(true);
+    try std.testing.expectEqual(16, s.width(costs, 16));
+    for (0..40) |_| s.add(false);
+    try std.testing.expectEqual(4, s.width(costs, 16));
+    for (0..64) |_| s.add(false);
+    try std.testing.expectEqual(2, s.width(costs, 16));
+    for (0..110) |_| s.add(false);
+    try std.testing.expectEqual(1, s.width(costs, 16));
+    const hot: Spec = .{ .hits = 64, .trials = 64 };
+    try std.testing.expectEqual(16, hot.width(costs, 16));
+    try std.testing.expectEqual(8, hot.width(costs, 8));
+    try std.testing.expectEqual(4, hot.width(costs, 5));
+    try std.testing.expectEqual(1, hot.width(@splat(0), 16));
+}
 
 test "a rejected branch supplies at most one guess and never enters history" {
     var p: Predictor = .{ .space = 220 };

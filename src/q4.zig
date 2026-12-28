@@ -228,6 +228,7 @@ pub const Mode = enum(u8) {
     mmla8,
     full5,
     full6,
+    tile8,
     _,
 
     // Verification only. Consume the entire batch in one stripe pass.
@@ -237,7 +238,7 @@ pub const Mode = enum(u8) {
             .tile5, .full5, .zip5, .lane5, .mmla5 => 5,
             .tile6, .full6, .zip6, .lane6, .mmla6 => 6,
             .tile7, .zip7, .lane7, .mmla7 => 7,
-            .lane8, .mmla8 => 8,
+            .lane8, .mmla8, .tile8 => 8,
             else => null,
         };
     }
@@ -524,7 +525,7 @@ pub const Stripe = extern struct {
                 const i = part * unroll + index;
                 // Four words contribute at most 16 * 15 * 128 = 30720 per i16 lane.
                 var pairs: [batch][blocks]@Vector(16, i16) = @splat(@splat(@splat(0)));
-                if (ahead != 0 and batch == 1 and g + ahead < groups.len) {
+                if (ahead != 0 and batch <= 2 and g + ahead < groups.len) {
                     const step = if (cpu.arch == .aarch64 and @import("builtin").os.tag == .macos) 2 else 1;
                     inline for (0..4 / step) |j| @prefetch(&groups[g + ahead].codes[4 * i + j * step], .{});
                 }
