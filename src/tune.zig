@@ -212,6 +212,24 @@ const Plan = extern struct {
         return std.meta.eql(p.pairPick(), prior.pairPick()) and std.meta.eql(p.teams(), prior.teams());
     }
 
+    // Width pricing never reaches long attention, prompt batches or
+    // the width-five down projection. Worker wake boundaries still matter.
+    fn sameWidths(p: Plan, other: Plan) bool {
+        var q = other;
+        q.verify_us = p.verify_us;
+        q.spec_us = p.spec_us;
+        q.decode.attention.long = p.decode.attention.long;
+        q.prompt.attention.long = p.prompt.attention.long;
+        q.pair.long = p.pair.long;
+        q.batch = p.batch;
+        q.down5_rows = p.down5_rows;
+        for (Schedule.widths, p.verify, &q.verify) |n, job, *other_job| {
+            if (job.workers != other_job.workers) return false;
+            if (std.mem.findScalar(usize, &Predictor.Spec.widths, n) == null) other_job.* = job;
+        }
+        return std.meta.eql(p, q);
+    }
+
     // A wider kernel can be faster. Only a partial table is invalid.
     fn specReady(p: Plan) bool {
         const s = p.spec_us;
@@ -649,12 +667,11 @@ const Graph = struct {
     const cycle = 4;
     const cycle_rows = std.mem.alignForward(usize, L.vocab / (L.layers / cycle), 64);
 
-    fn init(a: std.mem.Allocator, fixture: Fixture, pool: *Pool, plan: *Plan) !Graph {
+    fn init(a: std.mem.Allocator, fixture: Fixture, pool: *Pool, plan: *Plan, cap: usize) !Graph {
         var f = fixture;
         var rng = std.Random.DefaultPrng.init(42);
         const random = rng.random();
         try f.pack(a, plan.*);
-        const cap = Predictor.contexts[1] + 2;
         var cache = try A.init(a, pool.io, cap, A.globalBytes(cap));
         cache.pool = pool;
         history(&cache);
@@ -786,22 +803,6 @@ const Graph = struct {
         std.debug.print("  graph {d} layers + head @{d}  single/pair {d}/{d} us\n", .{ L.layers, g.pos, single, pair });
     }
 
-    // Use the same layer cycle and share of the head for every width.
-    fn measureWidths(g: *Graph) void {
-        var samples: [Predictor.Spec.widths.len][5]i64 = undefined;
-        for (0..samples[0].len) |i| {
-            for (Predictor.Spec.widths, &samples) |n, *times| times[i] = g.run(n, cycle, cycle_rows);
-        }
-        for (&samples, &g.plan.spec_us) |*times, *cost| {
-            const us = median(times);
-            if (us <= 0) {
-                g.plan.spec_us = @splat(0);
-                return;
-            }
-            cost.* = std.math.lossyCast(u32, us * (L.layers / cycle));
-        }
-    }
-
     // Replay the same 512 positions whatever the chosen batch size.
     fn prefill(g: *Graph) i64 {
         const pos = g.pos;
@@ -868,7 +869,6 @@ fn tuneLookup(tests: *Paired, g: *Graph, prior: ?Plan) ![2][2]u32 {
         g.pos = pos;
         Graph.history(&g.cache);
         try g.audit();
-        if (pos == Predictor.contexts[0]) g.measureWidths();
     }
     for (Predictor.contexts, &result, 0..) |pos, *us, index| {
         g.pos = pos;
@@ -1245,12 +1245,169 @@ fn tuneDown5(tests: *Paired, h: *const Host, g: *Graph) !void {
     if (try improves(tests, h, g, &other, .verify5_down)) g.plan.down5_rows = proposed.down5_rows;
 }
 
+// Measure each width at every position, in both directions. Keep a sweep
+// together so a page-in never changes the sample mix for just one width.
+const Calibration = struct {
+    const sizes = Predictor.Spec.widths;
+    const rounds = 2 * sizes.len;
+    const Sweep = [sizes.len]i64;
+    const Costs = [sizes.len]u32;
+
+    samples: [rounds]Sweep = undefined,
+    len: usize = 0,
+
+    fn index(round: usize, pos: usize) usize {
+        const i = if (round % 2 == 0) pos else sizes.len - 1 - pos;
+        return (round / 2 + i) % sizes.len;
+    }
+
+    const Reference = struct { graph: *Graph, times: *Calibration };
+
+    fn measure(h: *const Host, g: *Graph, reference: ?Reference) Calibration {
+        var result: Calibration = .{};
+        const old = if (reference) |r| r.graph else g;
+        const move = old.plan.pin != g.plan.pin;
+        defer if (move) place(h, g.plan.pin);
+        const count: usize = if (reference == null) 1 else 2;
+        for (0..rounds + 1) |pass| {
+            const faults = host.pageIns();
+            var valid = true;
+            for (0..sizes.len) |j| {
+                const k = index(pass, j);
+                // Alternate which schedule goes first at each width.
+                for (0..count) |step| {
+                    const before = (pass + step) % count != 0;
+                    const trial = if (before) old else g;
+                    if (move) place(h, trial.plan.pin);
+                    const us = trial.run(sizes[k], Graph.cycle, Graph.cycle_rows);
+                    if (us <= 0) valid = false;
+                    const out = if (before) reference.?.times else &result;
+                    out.samples[result.len][k] = us;
+                }
+            }
+            if (pass != 0 and valid and host.pageIns() == faults) result.len += 1;
+        }
+        if (reference) |r| r.times.len = result.len;
+        return result;
+    }
+
+    fn reliable(c: *const Calibration) bool {
+        return c.len > rounds / 2;
+    }
+
+    // Only transfer an early measurement when whole sweeps have clearly
+    // slowed down. A noisy ratio of two schedules can be worse than either.
+    fn faster(a: *const Calibration, b: *const Calibration) bool {
+        var times: [2][rounds]i64 = undefined;
+        for ([_]*const Calibration{ a, b }, &times) |c, *row| {
+            for (c.samples[0..c.len], 0..) |s, i| {
+                row[i] = 0;
+                for (s) |us| row[i] += us;
+            }
+            std.mem.sort(i64, row[0..c.len], {}, std.sort.asc(i64));
+        }
+        // Require disjoint ranges after trimming one tail sample on each side.
+        return times[0][a.len - 2] < times[1][1];
+    }
+
+    fn costs(c: *const Calibration, extra: ?*const Calibration) Costs {
+        var result: Costs = undefined;
+        for (&result, 0..) |*us, k| {
+            var times: [2 * rounds]i64 = undefined;
+            for (c.samples[0..c.len], 0..) |s, i| times[i] = s[k];
+            var n = c.len;
+            if (extra) |e| {
+                for (e.samples[0..e.len], n..) |s, i| times[i] = s[k];
+                n += e.len;
+            }
+            us.* = std.math.lossyCast(u32, median(times[0..n]) * (L.layers / Graph.cycle));
+        }
+        return result;
+    }
+
+    const Method = enum { direct, early, pooled, adjusted, off };
+
+    fn method(final: *const Calibration, early: *const Calibration, baseline: ?*const Calibration) Method {
+        if (!final.reliable()) return if (baseline == null and early.reliable()) .early else .off;
+        if (!early.reliable()) return .direct;
+        if (baseline) |old| return if (early.faster(old)) .adjusted else .direct;
+        if (early.faster(final)) return .early;
+        return if (final.faster(early)) .direct else .pooled;
+    }
+
+    // The first build can change kernels. Apply the paired speed ratio
+    // at each width to its own pre-search measurement.
+    fn adjust(final: *const Calibration, old: *const Calibration, early: Costs) Costs {
+        var result = early;
+        for (&result, 0..) |*us, k| {
+            var adjusted: [rounds]i64 = undefined;
+            for (final.samples[0..final.len], old.samples[0..old.len], 0..) |s, b, j| {
+                const t = @as(i128, us.*) * s[k] + @divTrunc(b[k], 2);
+                adjusted[j] = std.math.lossyCast(u32, @divTrunc(t, b[k]));
+            }
+            us.* = @intCast(@max(1, median(adjusted[0..final.len])));
+        }
+        return result;
+    }
+};
+
+fn earlyWidths(io: Io, h: *const Host, plan: *Plan) !Calibration {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: Pool = .{ .io = io };
+    var g = try Graph.init(a, try Fixture.init(a), &pool, plan, Predictor.contexts[0] + Predictor.Spec.max_width);
+    pool.spins.store(plan.spins, .monotonic);
+    try g.startPool(&pool, h);
+    defer pool.stop();
+    return Calibration.measure(h, &g, null);
+}
+
+fn finalWidths(h: *const Host, g: *Graph, original: *Graph, early: *const Calibration) Calibration.Costs {
+    if (!g.plan.calibrated()) return @splat(0);
+    g.pos = Predictor.contexts[0];
+    Graph.history(&g.cache);
+    const changed = early.reliable() and !g.plan.sameWidths(original.plan.*);
+    const separate = changed and (original.plan.spins != g.plan.spins or
+        !std.meta.eql(original.plan.teams(), g.plan.teams()));
+    var pool: Pool = .{ .io = g.pool.io };
+    if (separate) {
+        pool.spins.store(original.plan.spins, .monotonic);
+        // The extra pool is optional. Its worker limit can differ from
+        // the winner's, even on a host where the search succeeded.
+        original.startPool(&pool, h) catch |err| {
+            std.log.warn("cannot replay original schedule ({s}), measuring winner alone", .{@errorName(err)});
+            const direct = Calibration.measure(h, g, null);
+            return if (direct.reliable()) direct.costs(null) else @splat(0);
+        };
+    }
+    defer if (separate) pool.stop();
+    var baseline: Calibration = .{};
+    const final = Calibration.measure(h, g, if (changed) .{ .graph = original, .times = &baseline } else null);
+    const method = final.method(early, if (changed) &baseline else null);
+    std.debug.print("  width calibration  {s}  {d}/{d} clean sweeps before/after search{s}\n", .{
+        @tagName(method), early.len, final.len, if (changed) ", paired schedules" else "",
+    });
+    return switch (method) {
+        .direct => final.costs(null),
+        .early => early.costs(null),
+        .pooled => final.costs(early),
+        .adjusted => final.adjust(&baseline, early.costs(null)),
+        .off => @splat(0),
+    };
+}
+
 fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: bool) !Plan {
     const a = init.arena.allocator();
-    var f = try Fixture.init(a);
-    var plan = prior orelse Plan.initial(h);
+    var initial = prior orelse Plan.initial(h);
+    var plan = initial;
     var tests: Paired = .{};
     place(h, plan.pin);
+    const early = earlyWidths(init.io, h, &initial) catch |err| blk: {
+        std.log.warn("skipping early width measurement ({s})", .{@errorName(err)});
+        break :blk Calibration{};
+    };
+    var f = try Fixture.init(a);
     const decode = try race(init.io, h, f, false, null);
     const prompt = try race(init.io, h, f, true, decode[0].pick.rows);
     // Screening only. The final comparison uses fresh measurements.
@@ -1266,7 +1423,10 @@ fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: boo
         candidate.batch,
     });
     var pool: Pool = .{ .io = init.io };
-    var graph = try Graph.init(a, f, &pool, &plan);
+    var graph = try Graph.init(a, f, &pool, &plan, Predictor.contexts[1] + 2);
+    // Retain the original layout if the winner needs a repack.
+    var original = graph;
+    original.plan = &initial;
     {
         var teams = Teams.init(h, plan);
         teams.add(candidate.decode.workers);
@@ -1334,6 +1494,7 @@ fn search(init: std.process.Init, h: *const Host, prior: ?Plan, same_source: boo
     try tuneSpins(&tests, &graph);
     const compatible = same_source and plan.sameVerifier(prior.?);
     plan.verify_us = try tuneLookup(&tests, &graph, if (compatible) prior else null);
+    plan.spec_us = finalWidths(h, &graph, &original, &early);
     return plan;
 }
 
@@ -2049,4 +2210,67 @@ test "the benchmark covers all projection shapes and exactly one 3:1 attention c
         }
         try std.testing.expectEqual(L.local(l % 4), L.local(l));
     }
+}
+
+test "lookup sweeps balance order and position" {
+    const n = Calibration.sizes.len;
+    var counts: [n][n][2]u8 = @splat(@splat(@splat(0)));
+    for (1..Calibration.rounds + 1) |i| {
+        var seen: [n]bool = @splat(false);
+        for (&counts, 0..) |*row, j| {
+            const k = Calibration.index(i, j);
+            try std.testing.expect(!seen[k]);
+            seen[k] = true;
+            row[k][i % 2] += 1;
+        }
+    }
+    for (counts) |row| for (row) |c| try std.testing.expectEqual([2]u8{ 1, 1 }, c);
+}
+
+test "short lookup ignores a long-only win but tracks kernels and wake boundaries" {
+    const p = Plan.initial(&.{ .performance = 8, .page = 4096 });
+    var q = p;
+    q.prompt.attention.long = .{ .heads = 8, .transpose = 1 };
+    q.verify_us = @splat(.{ 100, 120 });
+    q.spec_us = @splat(200);
+    q.batch /= 2;
+    q.down5_rows = 32;
+    try std.testing.expect(p.sameWidths(q));
+    q.prompt.attention.global.heads = 8;
+    try std.testing.expect(!p.sameWidths(q));
+    q = p;
+    q.verify[0] = p.prompt.kernel();
+    try std.testing.expect(!p.sameWidths(q));
+    q = p;
+    q.profiles[2].teams[2] = 4;
+    try std.testing.expect(!p.sameWidths(q));
+    q = p;
+    q.spins = 0;
+    try std.testing.expect(!p.sameWidths(q));
+}
+
+test "only sustained drift justifies adjusting the winning schedule" {
+    const early: Calibration = .{ .len = Calibration.rounds, .samples = @splat(@splat(100)) };
+    var late = early;
+    late.samples[0] = @splat(1000);
+    try std.testing.expectEqual(.pooled, late.method(&early, null));
+    try std.testing.expectEqual(.direct, late.method(&early, &late));
+    try std.testing.expectEqual(early.costs(null), late.costs(&early));
+
+    late.samples = @splat(.{ 110, 125, 150, 200, 300 });
+    var final = late;
+    final.samples = @splat(.{ 110, 100, 135, 120, 150 });
+    final.samples[0] = @splat(800);
+    try std.testing.expectEqual(.early, late.method(&early, null));
+    try std.testing.expectEqual(.direct, early.method(&late, null));
+    try std.testing.expectEqual(.adjusted, final.method(&early, &late));
+    const result = final.adjust(&late, early.costs(null));
+    try std.testing.expectEqual(Calibration.Costs{ 1300, 1040, 1170, 780, 650 }, result);
+    try std.testing.expectEqual(.direct, final.method(&.{}, null));
+    final.len = Calibration.rounds / 2;
+    try std.testing.expectEqual(.off, final.method(&early, &late));
+    try std.testing.expectEqual(.early, final.method(&early, null));
+    try std.testing.expectEqual(.off, final.method(&final, null));
+    try std.testing.expectEqual(.off, final.method(&early, &late));
+    try std.testing.expectEqual(.direct, early.method(&final, null));
 }
