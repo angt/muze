@@ -132,6 +132,14 @@ fn lookup(history: []const u32, block: []u32) usize {
     return count;
 }
 
+// After one substitution the remaining copy may still line up. Only
+// extend a pair if it agrees, and score these guesses separately.
+fn resumeCopy(spec: *Predictor.Spec, costs: @TypeOf(tune.spec_us), window: []u32, pair: usize, tail: []const u32) usize {
+    if (tail.len == 0 or (pair == 2 and window[1] != tail[0])) return pair;
+    @memmove(window[1..][0..tail.len], tail);
+    return @max(pair, spec.select(costs, window[0 .. 1 + tail.len]));
+}
+
 fn current(io: Io, path: Str) !?L.Header {
     const f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -263,12 +271,15 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
     var passes: usize = 0;
     var available: usize = 1;
     var spec: Predictor.Spec = .{};
+    var retry: Predictor.Spec = .{};
+    var copied: usize = 0;
     var timing: Predictor.Timing = .{};
     const reads = e.weights.read_bytes;
     const faults = if (o.verbose) host.pageIns() else 0;
     const decode_start = if (o.verbose) Io.Timestamp.now(io, .awake) else undefined;
     outer: while (true) {
         var carry: ?u32 = null;
+        var tail: []const u32 = &.{};
         var row: usize = 0;
         for (0..available) |i| {
             const selected = try e.draw(available, row, n);
@@ -278,7 +289,10 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
             else if (i + 1 < available and id == block[i + 1]) i + 1 else null;
             const matched = next != null;
             accepted += @intFromBool(matched);
-            if (wide) spec.observe(id, block[i + 1 .. available]);
+            if (wide) {
+                spec.observe(id, block[i + 1 .. available]);
+                retry.observe(id, block[i + 1 .. available]);
+            }
             if (o.verbose) std.debug.print("token {d}  logit {d:.4}\n", .{ id, Sampler.cap(selected.raw) });
             const stop = id == Tokenizer.eot or id == Tokenizer.eos or (chat and id == Tokenizer.eom);
             if (trace) |b| {
@@ -297,8 +311,10 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
             if (!matched) {
                 // Row one followed a rejected token. Its draw is only a
                 // proposal for the same position in the next target pass.
-                if (predictor != null and i + 1 < available and n + 1 < o.count)
+                if (predictor != null and i + 1 < available and n + 1 < o.count) {
                     carry = (try e.draw(available, i + 1, n)).id;
+                    if (i + 2 < copied) tail = block[i + 2 .. copied];
+                }
                 if (e.pos > ids.len) {
                     e.pos -= available - (i + 1);
                     if (draft) |d| {
@@ -319,10 +335,14 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         e.cache.tree = null;
         const left = o.count - n;
         const window = block[0..@min(lookup_limit, left)];
-        available = if (history) |h| lookup(h[0 .. ids.len + n], window) else 1;
-        if (wide) available = spec.select(tune.spec_us, window[0..available]);
+        const count = if (history) |h| lookup(h[0 .. ids.len + n], window) else 1;
+        available = if (wide) spec.select(tune.spec_us, window[0..count]) else count;
+        // Only a verified exact copy can seed a retry. A lookup miss
+        // leaves the old tail intact, even if the pair rewrites slot 1.
+        copied = if (wide and available > 1) count else 0;
         if (available == 1) {
             if (predictor) |p| available = p.propose(window, carry, if (auto) timing.price(tune.verify_us, e.pos) else null);
+            if (count == 1) available = resumeCopy(&retry, tune.spec_us, window, available, tail);
         }
         if (available == 1 and left > 1 and draft != null) {
             available = @min(o.width, left);
@@ -390,6 +410,24 @@ test "lookup matches prior text, overlaps periods and bounds speculative width" 
     try std.testing.expectEqualSlices(u32, &.{ 2, 1, 2, 1, 2, 1, 2 }, b[0..7]);
     try std.testing.expectEqual(1, lookup(&.{ 2, 2, 2 }, b[0..1]));
     try std.testing.expectError(error.BadBlockSize, Options.parse(&.{ "muze", "--lookup", "17", "x" }));
+}
+
+test "resume an interrupted copy without displacing a conflicting pair" {
+    const costs = [5]u32{ 100, 101, 105, 200, 400 };
+    var s: Predictor.Spec = .{};
+    var b = [_]u32{ 9, 8, 3, 4, 5, 6 };
+    try std.testing.expectEqual(2, resumeCopy(&s, costs, b[0..5], 2, b[2..]));
+    try std.testing.expectEqual(8, b[1]);
+    try std.testing.expect(s.pending == null);
+    b[1] = 3;
+    try std.testing.expectEqual(4, resumeCopy(&s, costs, b[0..5], 2, b[2..]));
+    try std.testing.expectEqualSlices(u32, &.{ 9, 3, 4, 5, 6 }, b[0..5]);
+    s.observe(7, b[1..4]);
+    try std.testing.expectEqual(1, s.trials);
+    try std.testing.expectEqual(0, s.hits);
+    try std.testing.expectEqual(1, resumeCopy(&s, costs, b[0..1], 1, &.{}));
+    try std.testing.expectEqual(2, resumeCopy(&s, costs, b[0..2], 1, b[3..4]));
+    try std.testing.expectEqual(5, b[1]);
 }
 
 test "continuation limits in tokens and multiples of 1024" {
