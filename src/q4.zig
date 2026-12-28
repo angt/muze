@@ -158,10 +158,16 @@ pub const Dot = enum(u8) {
 // intrinsics. No external object or runtime implementation is involved.
 extern fn @"llvm.aarch64.neon.smmla.v4i32.v16i8"(@Vector(4, i32), @Vector(16, i8), @Vector(16, i8)) @Vector(4, i32);
 extern fn @"llvm.aarch64.neon.sdot.v4i32.v16i8"(@Vector(4, i32), @Vector(16, i8), @Vector(16, i8)) @Vector(4, i32);
-extern fn @"llvm.x86.avx512.vpdpbusd.256"(@Vector(8, i32), @Vector(32, u8), @Vector(32, i8)) @Vector(8, i32);
-extern fn @"llvm.x86.avx512.vpdpbusd.512"(@Vector(16, i32), @Vector(64, u8), @Vector(64, i8)) @Vector(16, i32);
-extern fn @"llvm.x86.avx2.pmadd.ub.sw"(@Vector(32, u8), @Vector(32, i8)) @Vector(16, i16);
-extern fn @"llvm.x86.avx2.pmadd.wd"(@Vector(16, i16), @Vector(16, i16)) @Vector(8, i32);
+
+// Win64 passes wide vectors by pointer. LLVM intrinsics take them by value.
+const x86_cc: std.lang.CallingConvention = if (std.lang.CallingConvention.c == .x86_64_win)
+    .{ .x86_64_vectorcall = .{} }
+else
+    .c;
+extern fn @"llvm.x86.avx512.vpdpbusd.256"(@Vector(8, i32), @Vector(32, u8), @Vector(32, i8)) callconv(x86_cc) @Vector(8, i32);
+extern fn @"llvm.x86.avx512.vpdpbusd.512"(@Vector(16, i32), @Vector(64, u8), @Vector(64, i8)) callconv(x86_cc) @Vector(16, i32);
+extern fn @"llvm.x86.avx2.pmadd.ub.sw"(@Vector(32, u8), @Vector(32, i8)) callconv(x86_cc) @Vector(16, i16);
+extern fn @"llvm.x86.avx2.pmadd.wd"(@Vector(16, i16), @Vector(16, i16)) callconv(x86_cc) @Vector(8, i32);
 
 inline fn madd(comptime path: Dot, comptime n: usize, acc: @Vector(n / 4, i32), a: @Vector(n, u8), b: @Vector(n, i8)) @Vector(n / 4, i32) {
     if (path == .vnni512) return @"llvm.x86.avx512.vpdpbusd.512"(acc, a, b);
