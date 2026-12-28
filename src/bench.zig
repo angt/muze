@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const L = @import("layout.zig");
 const tune = @import("tune");
 const Schedule = @import("schedule.zig");
+const Spec = @import("predictor.zig").Spec;
 const Tuner = @import("tune.zig");
 const Engine = @import("engine.zig");
 const Profile = @import("profile.zig");
@@ -31,13 +32,14 @@ pub const usage = std.fmt.comptimePrint(
     \\  Optional cases for 2 and 16 queries at 2K local and 32K global
     \\    local_pair  global_pair  local_prompt  global_prompt
     \\  verify4  verify5  verify6  verify7  verify8  verify12  verify16   layer projections at each width
-    \\  pass1 .. pass12   52 layers + full top-64 head at 256 tokens, one reused layer
+    \\  pass1 .. pass16   52 layers + full top-64 head at 256 tokens, one reused layer
     \\  draft_head   full draft head for --draft 4
     \\  draft_conv  draft_conv8   one BF16 convolution projection at width 4 or 8
     \\  draft_local256  draft_local   one draft attention layer at 256 and 2K, width 4
     \\
     \\Chat uses a local model. Run 'muze download' first.
-    \\Use --lookup 0|2 to override auto lookup. Defaults to seed 42 and 16 tokens.
+    \\Use --lookup N to override auto lookup (0 off, 2 pair, 3..16 repeat text).
+    \\Chat defaults to seed 42 and 16 tokens.
     \\Use --draft N for DFlash-2 with a local assistant. Use 'muze check' to verify generation.
     \\Use --profile to break down decode time per target pass.
     \\
@@ -95,7 +97,7 @@ const Settings = struct {
         if ((s.shortlist orelse 0) != 0) return error.IncompatibleReport;
         if (s.lookup) |n| {
             const combined = s.mode == .check and s.draft != 0 and n == 2;
-            if (!combined and (s.mode != .chat or (n != 0 and n != 2))) return error.InvalidLookup;
+            if (!combined and (s.mode != .chat or n == 1 or n > Spec.max_width)) return error.InvalidLookup;
         }
         if (s.mode == .check and s.count < 3) return error.CheckNeedsThreeTokens;
         if ((s.mode == .micro) != (s.cases.len != 0)) return error.InvalidCase;
@@ -299,6 +301,8 @@ const Session = struct {
     record_ns: u64 = 0,
     verify_ns: u64 = 0,
     target: Target = .{},
+    // Index n - 1 counts target passes at width n. Older reports omit this.
+    passes_by_width: ?[Spec.max_width]usize = null,
     profile: ?Profile = null,
     lock_ns: u64 = 0,
     lock_peak: usize = 0,
@@ -342,6 +346,7 @@ pub const Trace = struct {
 
     pub fn start(t: *Trace, e: *Engine, tokens: usize, budget: usize) void {
         const s = t.result;
+        s.passes_by_width = @splat(0);
         s.prompt_tokens = tokens;
         s.budget = budget;
         s.batch = e.batch;
@@ -353,6 +358,7 @@ pub const Trace = struct {
         const s = t.result;
         switch (part) {
             .target => {
+                s.passes_by_width.?[n - 1] += 1;
                 e.head_ns = &s.target_head_ns;
                 t.read_bytes = e.weights.read_bytes + e.cache.spill_read;
                 t.usage = host.Usage.read();
@@ -436,6 +442,7 @@ const Report = struct {
     cores: []const u16 = &tune.cores,
     reader: u16 = tune.reader,
     verify_us: [2][2]u32 = tune.verify_us,
+    spec_us: ?@TypeOf(tune.spec_us) = null,
     verify: []const Schedule.Kernel = &.{},
     down5_rows: u8 = tune.down5_rows,
     plan: ?u64 = tune.plan_id,
@@ -493,6 +500,11 @@ const Report = struct {
             const valid_lookup = if (plain) s.lookup == null or s.lookup == 2 else s.lookup == expected.lookup;
             if (!valid_lookup or s.draft != expected.draft or s.ids.len == 0 or s.ids.len > r.settings.count or
                 s.prompt.ns == 0 or s.decode.ns == 0) return error.InvalidReport;
+            if (s.passes_by_width) |counts| {
+                var left = s.decode.passes;
+                for (counts) |n| left = std.math.sub(usize, left, n) catch return error.InvalidReport;
+                if (left != 0) return error.InvalidReport;
+            }
         }
         return r;
     }
@@ -561,6 +573,13 @@ fn header(w: *Io.Writer, r: Report, base: ?Report) !void {
     try w.print("{s}   {s}   plan {x}   prefetch {d}   switch {d}   batch {d}   spins {d}\n", .{
         r.cpu, r.pack, r.plan orelse 0, r.prefetch, r.cutoff, r.prefill, r.spins,
     });
+    if (r.spec_us) |costs| {
+        if (costs[0] != 0) {
+            try w.writeAll("Lookup us by width");
+            for (Spec.widths, costs) |n, us| try w.print("  {d}={d}", .{ n, us });
+            try w.writeByte('\n');
+        } else try w.writeAll("No lookup width estimates\n");
+    }
     try w.writeAll(Tuner.phase_header);
     inline for (.{ "decode", "pair", "prompt" }) |name| {
         const p = @field(r, name);
@@ -728,14 +747,25 @@ fn showProfile(w: *Io.Writer, s: *const Session, p: *const Profile) !void {
     });
 }
 
+fn showWidths(w: *Io.Writer, label: Str, counts: [Spec.max_width]usize) !void {
+    try w.writeAll(label);
+    for (counts, 1..) |count, n| {
+        if (count != 0) try w.print("  {d}x{d}", .{ n, count });
+    }
+    try w.writeByte('\n');
+}
+
 fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
     const draws = s.ids.len - 1;
     const rate = number(draws) * 1e9 / number(s.decode.ns);
-    if (s.draft != 0) {
-        try w.print("\ndraft {d:<2}{s}", .{ s.draft, if (s.lookup == 2) " + lookup" else "" });
-    } else {
-        const lookup = if (s.lookup == null) "auto" else if (s.lookup == 0) "off" else "pair";
-        try w.print("\nlookup {s:<4}", .{lookup});
+    if (s.draft != 0) try w.print("\ndraft {d:<2}", .{s.draft});
+    if (s.draft == 0 or (s.lookup orelse 0) != 0) {
+        try w.writeAll(if (s.draft == 0) "\nlookup " else " + lookup ");
+        if (s.lookup) |n| switch (n) {
+            0 => try w.writeAll("off"),
+            2 => try w.writeAll("pair"),
+            else => try w.print("{d}", .{n}),
+        } else try w.writeAll("auto");
     }
     try w.print("   {d} prompt tokens   batch {d} -> {d}   budget {d} MiB\n", .{
         s.prompt_tokens, s.batch, s.final_batch, s.budget >> 20,
@@ -780,6 +810,12 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
             number(p.streamed) / 1048576, number(p.wait_ns) / 1e6, number(p.kv_read) / 1048576, p.faults,
         });
     }
+    if (s.passes_by_width) |counts| {
+        if (old) |prev| if (prev.passes_by_width) |before| {
+            if (!std.mem.eql(usize, &counts, &before)) try showWidths(w, "Previous width x passes", before);
+        };
+        if (s.decode.passes != 0) try showWidths(w, "Target width x passes  ", counts);
+    }
     try w.print("Output {x}", .{s.text_hash});
     if (s.logits_hash) |hash| try w.print("   logits {x}", .{hash});
     if (old) |prev| {
@@ -788,7 +824,8 @@ fn show(w: *Io.Writer, s: Session, old: ?Session) !void {
         if (draws > 0) {
             try w.writeAll("   decode ");
             try delta(w, number(prev.decode.ns), number(s.decode.ns));
-            if (s.draft != 0) try w.print("   {d} -> {d} passes", .{ prev.decode.passes, s.decode.passes });
+            if (s.draft != 0 or prev.decode.passes != s.decode.passes)
+                try w.print("   {d} -> {d} passes", .{ prev.decode.passes, s.decode.passes });
         }
         if (s.prompt.storage() or prev.prompt.storage() or s.decode.storage() or prev.decode.storage()) {
             try w.writeAll("   includes I/O or paging");
@@ -886,6 +923,7 @@ pub fn run(b: Bench, a: std.mem.Allocator, io: Io, comptime generate: anytype) !
     if (settings.profile and settings.mode == .micro) return error.ModelOption;
     if (b.settings.mode == .check and settings.mode != .check) return error.ExpectedCheckReport;
     var report = Report{ .version = 1, .host_id = machine, .settings = settings, .spins = tune.spins, .verify = comptime &Schedule.verification(tune) };
+    report.spec_us = tune.spec_us;
     var file = if (b.save) |path| try newReport(.cwd(), io, path) else null;
     defer if (file) |*f| f.deinit(io);
     if (b.json or file != null or base != null) report.executable = executableId(io);
@@ -1047,6 +1085,37 @@ test "bench reports round trip and reject changed hosts and empty samples" {
     ns[0] = 0;
     const invalid = try std.json.Stringify.valueAlloc(a, r, .{});
     try std.testing.expectError(error.InvalidReport, Report.parseReport(a, invalid, r.host_id, null));
+}
+
+test "bench covers all pass widths and saves actual target counts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const passes = try parse(a, &.{ "pass13", "pass14", "pass15", "pass16" });
+    try std.testing.expectEqualSlices(Micro.Case, &.{ .pass13, .pass14, .pass15, .pass16 }, passes.settings.cases);
+    try std.testing.expectError(error.InvalidCase, parse(a, &.{"pass17"}));
+    try std.testing.expectError(error.InvalidLookup, parse(a, &.{ "chat", "--lookup", "17" }));
+    try std.testing.expectError(error.InvalidLookup, parse(a, &.{ "check", "--draft", "4", "--lookup", "3" }));
+    const settings = (try parse(a, &.{ "chat", "--lookup", "16", "-n", "32" })).settings;
+    var row = settings.session(0);
+    const ids: [18]u32 = @splat(1);
+    row.ids = &ids;
+    row.prompt.ns = 1;
+    row.decode = .{ .ns = 1, .passes = 2 };
+    row.proposed = 15;
+    var r = Report{ .version = 1, .host_id = 42, .settings = settings, .sessions = (&row)[0..1] };
+    const legacy = try std.json.Stringify.valueAlloc(a, r, .{ .emit_null_optional_fields = false });
+    const old = try Report.parseReport(a, legacy, 42, null);
+    try std.testing.expect(old.spec_us == null and old.sessions[0].passes_by_width == null);
+    row.passes_by_width = @splat(0);
+    row.passes_by_width.?[0] = 1;
+    row.passes_by_width.?[15] = 1;
+    r.spec_us = .{ 100, 105, 120, 204, 387 };
+    const data = try std.json.Stringify.valueAlloc(a, r, .{});
+    try std.testing.expectEqualDeep(r, try Report.parseReport(a, data, 42, null));
+    row.passes_by_width.?[15] = 2;
+    const invalid = try std.json.Stringify.valueAlloc(a, r, .{});
+    try std.testing.expectError(error.InvalidReport, Report.parseReport(a, invalid, 42, null));
 }
 
 test "plain check reports accept pairs and auto but require a serial baseline" {

@@ -61,6 +61,10 @@ pub const Case = enum {
     pass10,
     pass11,
     pass12,
+    pass13,
+    pass14,
+    pass15,
+    pass16,
 };
 
 pool: *Pool,
@@ -382,7 +386,7 @@ pub fn run(a: std.mem.Allocator, pool: *Pool, name: Case, times: []u64) !Result 
     // Each case has an independent stream, including when run alone.
     var gen = std.Random.DefaultPrng.init(42);
     var m = Micro{ .a = a, .pool = pool, .random = gen.random() };
-    if (@backingInt(name) >= @backingInt(Case.pass1) and @backingInt(name) <= @backingInt(Case.pass12)) {
+    if (@backingInt(name) >= @backingInt(Case.pass1) and @backingInt(name) <= @backingInt(Case.pass16)) {
         const n: usize = @backingInt(name) - @backingInt(Case.pass1) + 1;
         var pass = try Pass.init(&m, n);
         defer pass.cache.deinit();
