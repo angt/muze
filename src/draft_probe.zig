@@ -42,8 +42,8 @@ const Batch = struct {
 
     // Visit three distinct matrices before changing kernels. Restore
     // the inputs because linearWith rounds activations in place.
-    fn run(b: Batch, pool: *Pool, comptime rows: usize, n: usize, start: usize, arm: usize) u64 {
-        const out: [*][rows]f32 = @ptrCast(b.out[arm].ptr);
+    fn run(b: Batch, pool: *Pool, comptime rows: usize, n: usize, start: usize, arm: usize, slot: usize) u64 {
+        const out: [*][rows]f32 = @ptrCast(b.out[slot].ptr);
         @memcpy(b.x[0 .. n * copies], b.src[0 .. n * copies]);
         const begin = Io.Timestamp.now(pool.io, .awake);
         for (0..copies) |m| {
@@ -63,7 +63,10 @@ const Batch = struct {
             const first = (start + pass) % 2;
             for (0..2) |k| {
                 const arm = first ^ k;
-                times[first][arm] = b.run(pool, rows, n, start, arm);
+                // Give each kernel both destinations per block. Flip the first
+                // destination every two sweeps, independently of kernel order.
+                const slot = k ^ ((sweep / 2) % 2);
+                times[first][arm] = b.run(pool, rows, n, start, arm, slot);
             }
             const len = n * rows * copies;
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(b.out[0][0..len]), std.mem.sliceAsBytes(b.out[1][0..len]))) return error.DraftProjectionMismatch;
