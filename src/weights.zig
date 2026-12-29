@@ -210,7 +210,7 @@ fn streaming(w: *Weights, a: std.mem.Allocator) !void {
 
 // A single missing query sample represents an entire ~238 MiB layer.
 // Before resizing, also sample the three large FFN matrices. A KV-only
-// pass skips the last FFN, so never count it as evicted.
+// pass skips the last query and FFN. Sample the final key instead.
 fn missingBytes(w: *const Weights, recovering: bool) ?usize {
     const page = std.heap.pageSize();
     const count = 32;
@@ -222,7 +222,7 @@ fn missingBytes(w: *const Weights, recovering: bool) ?usize {
         if (part != 1 and missing == 0 and !recovering) break;
         const layers: usize = if (part == 1) L.layers else L.layers - 1;
         for (0..layers) |l| {
-            const id = L.base(l) + part;
+            const id = if (l + 1 == L.layers) final_query + 1 else L.base(l) + part;
             if (id >= w.cold) break;
             if (!w.isMapped(id)) continue;
             const s = L.parts[id];
@@ -408,9 +408,13 @@ pub fn embed(w: *const Weights, id: u32, out: *[L.h]f32) !void {
     for (&codes, &params, 0..) |*code, p, g| q4.unpack(out[g * 256 ..][0..256], code, p);
 }
 
+// A prompt pass without logits ends after the final value matrix.
+const final_query = L.base(L.layers - 1) + 1;
+const kv_end = final_query + 3;
+
 pub fn start(w: *Weights, first: usize, logits: bool) !void {
     if (first == 1) try w.adapt();
-    const end: usize = if (!logits) L.base(L.layers - 1) + 5 else if (w.hot_head) L.last + 1 else L.parts.len;
+    const end: usize = if (!logits) kv_end else if (w.hot_head) L.last + 1 else L.parts.len;
     const start_id = @max(first, if (w.outputs == 0) w.cold else L.base(0) + 5);
     if (start_id >= end) return;
     w.index = 0;
@@ -439,7 +443,7 @@ fn produce(w: *Weights, first: usize, end: usize) void {
     host.place(tune.reader, true);
     var i: usize = 0;
     for (L.parts[first..end], first..) |s, id| {
-        if (w.isMapped(id)) continue;
+        if (w.isMapped(id) or (end == kv_end and id == final_query)) continue;
         var pos = s.start;
         const step = w.chunk(s);
         while (pos < s.end()) {
@@ -907,4 +911,26 @@ test "a multi-slab down projection keeps tile boundaries and a short tail" {
         }
         w.stop();
     }
+}
+
+test "a streamed prompt without logits skips the final query and gate" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "sparse", .{ .read = true });
+    defer file.close(io);
+    try file.setLength(io, L.parts[kv_end - 1].end());
+    for (0..3) |i| try file.writePositionalAll(io, &.{@intCast(i)}, L.parts[final_query + i].start);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = try init(arena.allocator(), io, file, 128, 0, false);
+    defer w.deinit();
+    try w.start(final_query, false);
+    defer w.stop();
+    for (final_query + 1..kv_end) |id| {
+        const bytes = try w.take(id, 0);
+        try std.testing.expectEqual(id - final_query, bytes[0]);
+        w.release(id);
+    }
+    try std.testing.expectEqual(L.parts[final_query + 1].len + L.parts[final_query + 2].len, w.read_bytes);
 }

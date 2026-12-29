@@ -486,12 +486,12 @@ fn sweepRows(comptime heads: usize, comptime transpose: bool, pool: ?*Pool, comp
     for (0..job.count) |i| Span.run(&job, i);
 }
 
-fn prepare(q: *Query, k: *KV, rope: ?*const Rope) void {
-    for (0..32) |i| {
+fn prepare(query: ?*Query, k: *KV, rope: ?*const Rope) void {
+    if (query) |q| for (0..32) |i| {
         const head = q[i * L.d ..][0..L.d];
         norm(head, null, 1e-5, 3.87);
         if (rope) |r| r.apply(head);
-    }
+    };
     for (0..2) |i| {
         const head = k[i * L.d ..][0..L.d];
         norm(head, null, 1e-5, 1);
@@ -507,13 +507,16 @@ pub fn prepareBatch(c: *Cache, layer: usize, rope: []const Rope, q: []Query, k: 
         rope: ?[]const Rope,
 
         fn run(b: @This(), i: usize) void {
-            prepare(&b.q[i], &b.k[i], if (b.rope) |r| &r[i] else null);
+            const skip = b.k.len - b.q.len;
+            prepare(if (i < skip) null else &b.q[i - skip], &b.k[i], if (b.rope) |r| &r[i] else null);
         }
     };
-    Pool.tokens(c.pool, q.len, Batch{ .q = q, .k = k, .rope = if (local) rope else null }, Batch.run);
+    Pool.tokens(c.pool, k.len, Batch{ .q = q, .k = k, .rope = if (local) rope else null }, Batch.run);
 }
 
 pub fn applyBatch(c: *Cache, layer: usize, pos: usize, rope: []const Rope, q: []Query, k: []KV, v: []const KV, gate: []const Query) !void {
+    // A shorter query slice covers the suffix of this final global batch.
+    std.debug.assert(q.len == k.len or (layer + 1 == L.layers and c.tree == null and q.len < k.len));
     c.prepareBatch(layer, rope, q, k);
     if (q.len == 2) return c.attend(tune.pair, layer, pos, q, k, v, gate);
     if (q.len < tune.cutoff) return c.attend(tune.decode, layer, pos, q, k, v, gate);
@@ -531,10 +534,10 @@ pub fn useTeam(pool: ?*Pool, comptime phase: tune.Phase, local: bool, len: usize
 }
 
 fn attend(c: *Cache, comptime phase: tune.Phase, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
-    const previous = useTeam(c.pool, phase, L.local(layer), pos + q.len);
+    const previous = useTeam(c.pool, phase, L.local(layer), pos + k.len);
     defer if (c.pool) |p| p.use(previous);
     if (L.local(layer)) return c.attendLocal(phase.heads, phase.transpose, layer, pos, q, k, v, gate);
-    if (pos + q.len > L.window)
+    if (pos + k.len > L.window)
         return c.attendGlobal(phase.long, layer, pos, q, k, v, gate);
     return c.attendGlobal(phase.global, layer, pos, q, k, v, gate);
 }
@@ -558,10 +561,11 @@ pub fn attendLocal(c: *Cache, comptime heads: usize, comptime transpose: bool, l
 
 pub fn attendGlobal(c: *Cache, comptime p: anytype, layer: usize, pos: usize, q: []Query, k: []const KV, v: []const KV, gate: []const Query) !void {
     const keep = c.global.len / 13;
-    if (pos + q.len > keep) return c.spilled(p, layer, pos, q, k, v, gate);
-    const memory = c.global[(layer / 4) * keep ..][0 .. pos + q.len];
+    if (pos + k.len > keep) return c.spilled(p, layer, pos, q, k, v, gate);
+    const memory = c.global[(layer / 4) * keep ..][0 .. pos + k.len];
     for (memory[pos..], k, v) |*dst, *key, *value| dst.* = Global.init(key, value);
-    sweepRows(p.heads, p.transpose, c.pool, Global, memory, pos, q, gate, &.{}, if (c.tree) |*t| t else null);
+    if (q.len == 0) return;
+    sweepRows(p.heads, p.transpose, c.pool, Global, memory, memory.len - q.len, q, gate, &.{}, if (c.tree) |*t| t else null);
 }
 
 // Read the prefix once per block. All queries see the old history. Each
@@ -576,19 +580,20 @@ fn spilled(c: *Cache, comptime phase: anytype, layer: usize, pos: usize, q: []Qu
     std.debug.assert(states.len == q.len * (32 / phase.heads));
     @memset(states, .{});
     const prefix = memory[0..@min(keep, pos)];
-    if (prefix.len != 0) sweep(phase.heads, phase.transpose, c.pool, Global, prefix, prefix.len, q, &.{}, states);
+    if (q.len != 0 and prefix.len != 0) sweep(phase.heads, phase.transpose, c.pool, Global, prefix, prefix.len, q, &.{}, states);
     var off: usize = 0;
     const old = pos -| keep;
-    while (off < old) {
+    while (q.len != 0 and off < old) {
         const chunk = c.scratch[0..@min(c.scratch.len, old - off)];
         try L.readAt(c.io, file, start + off * @sizeOf(Global), std.mem.sliceAsBytes(chunk));
         c.spill_read += chunk.len * @sizeOf(Global);
         sweep(phase.heads, phase.transpose, c.pool, Global, chunk, chunk.len, q, &.{}, states);
         off += chunk.len;
     }
-    const fresh = c.scratch[0..q.len];
+    // Include all fresh keys in the same sweep before spilling any of them.
+    const fresh = c.scratch[0..k.len];
     for (fresh, k, v) |*g, *key, *value| g.* = Global.init(key, value);
-    sweep(phase.heads, phase.transpose, c.pool, Global, fresh, 0, q, gate, states);
+    if (q.len != 0) sweep(phase.heads, phase.transpose, c.pool, Global, fresh, k.len - q.len, q, gate, states);
     const resident = keep -| pos;
     if (resident != 0) @memcpy(memory[pos..], fresh[0..resident]);
     try file.writePositionalAll(c.io, std.mem.sliceAsBytes(fresh[resident..]), start + old * @sizeOf(Global));
@@ -985,5 +990,53 @@ test "tree attention matches each standalone path across the sliding window" {
                 }
             }
         }
+    }
+}
+
+test "final queries see every prompt KV without rereading the fresh spill" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const len = 23;
+    const layer = L.layers - 1;
+    const expected = try a.alloc(Query, len);
+    const gates = try a.alloc(Query, len);
+    const q = try a.alloc(Query, len);
+    var ropes: [len]Rope = undefined;
+    var keys: [len]KV = undefined;
+    var values: [len]KV = undefined;
+    var gen = std.Random.DefaultPrng.init(52);
+    for (0..len) |i| {
+        ropes[i] = Rope.init(i);
+        for (&q[i]) |*x| x.* = gen.random().float(f32) - 0.5;
+        gates[i] = @splat(0.25);
+        for (&keys[i], &values[i]) |*k, *v| {
+            k.* = gen.random().float(f32) - 0.5;
+            v.* = gen.random().float(f32);
+        }
+    }
+    var whole = try init(a, std.testing.io, len, globalBytes(len));
+    defer whole.deinit();
+    var k = keys;
+    @memcpy(expected, q);
+    try whole.applyBatch(layer, 0, &ropes, expected, &k, &values, gates);
+    const actual = try a.alloc(Query, len);
+    for ([_]usize{ 0, 3, 12, 16, 20, len }) |keep| {
+        var c = try init(a, std.testing.io, len, globalBytes(keep));
+        defer c.deinit();
+        k = keys;
+        @memcpy(actual, q);
+        for ([_]usize{ 0, 6 }) |i| {
+            try c.applyBatch(layer, i, ropes[i..][0..6], actual[0..0], k[i..][0..6], values[i..][0..6], gates[0..0]);
+        }
+        try std.testing.expectEqual(0, c.spill_read);
+        try c.applyBatch(layer, 12, ropes[12..20], actual[18..20], k[12..20], values[12..20], gates[18..20]);
+        try std.testing.expectEqual((12 -| keep) * @sizeOf(Global), c.spill_read);
+        try c.applyBatch(layer, 20, ropes[20..], actual[20..], k[20..], values[20..], gates[20..]);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[18..]), std.mem.sliceAsBytes(actual[18..]));
+        var saved: [len]Global = undefined;
+        @memcpy(saved[0..keep], c.global[layer / 4 * keep ..]);
+        if (c.spill) |file| try L.readAt(c.io, file, layer / 4 * (len - keep) * @sizeOf(Global), std.mem.sliceAsBytes(saved[keep..]));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(whole.global[layer / 4 * len ..]), std.mem.asBytes(&saved));
     }
 }

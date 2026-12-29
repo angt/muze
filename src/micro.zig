@@ -364,7 +364,9 @@ const Pass = struct {
         t.layer.run(t.pool, stage);
     }
 
-    pub fn attend(t: *Pass, l: usize, _: usize) !void {
+    pub fn attend(t: *Pass, l: usize, batch: usize, n: usize) !void {
+        std.debug.assert(batch == n);
+        t.layer.run(t.pool, .qkv);
         const b = &t.block;
         try t.cache.applyBatch(l, pos, b.rope, b.q, b.k, b.v, b.gate);
     }

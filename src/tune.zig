@@ -764,7 +764,9 @@ const Graph = struct {
         g.work.run(g.pool, stage);
     }
 
-    pub fn attend(g: *Graph, l: usize, n: usize) !void {
+    pub fn attend(g: *Graph, l: usize, batch: usize, n: usize) !void {
+        std.debug.assert(batch == n);
+        g.work.run(g.pool, .qkv);
         const b = &g.block;
         const q = b.q[0..n];
         const k = b.k[0..n];

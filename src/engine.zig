@@ -76,8 +76,8 @@ pub fn deinit(e: *Engine) void {
     e.cache.deinit();
 }
 
-fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, n: usize, out: []f32) Pool.Job {
-    return projection(k, s, bytes, e.block.inputs[0..n], out, e.weights.stripes, e.weights.packed_rows);
+fn job(e: *Engine, comptime k: usize, s: L.Section, bytes: []const u8, inputs: []const q4.Input, out: []f32) Pool.Job {
+    return projection(k, s, bytes, inputs, out, e.weights.stripes, e.weights.packed_rows);
 }
 
 fn phaseIndex(n: usize) usize {
@@ -128,14 +128,14 @@ pub fn headWorkers(n: usize) usize {
     unreachable;
 }
 
-fn matrix(e: *Engine, comptime k: usize, id: usize, n: usize, out: []f32) !void {
+fn matrix(e: *Engine, comptime k: usize, id: usize, inputs: []const q4.Input, out: []f32) !void {
     const s = L.parts[id];
-    std.debug.assert(s.k == k and out.len >= s.n * n);
+    std.debug.assert(s.k == k and out.len >= s.n * inputs.len);
     var off: usize = 0;
     while (off < s.len) {
         const bytes = try e.weights.take(id, off);
         const first = off / (k / 256 * 132);
-        var task = e.job(k, s, bytes, n, out[first..]);
+        var task = e.job(k, s, bytes, inputs, out[first..]);
         task.softcap = s.kind == .head;
         if (s.kind == .up) task.gate = flat(e.block.swish)[first..];
         e.pool.run(task);
@@ -151,7 +151,7 @@ fn projections(e: *Engine, start: usize, n: usize, outputs: []const []f32) !void
     var mapped: usize = 0;
     while (mapped < outputs.len and e.weights.isMapped(start + mapped)) : (mapped += 1) {
         const id = start + mapped;
-        jobs[mapped] = e.job(L.h, L.parts[id], try e.weights.take(id, 0), n, outputs[mapped]);
+        jobs[mapped] = e.job(L.h, L.parts[id], try e.weights.take(id, 0), e.block.inputs[0..n], outputs[mapped]);
     }
     const ffn = L.parts[start].kind == .swish;
     if (ffn and mapped == 2) {
@@ -159,7 +159,7 @@ fn projections(e: *Engine, start: usize, n: usize, outputs: []const []f32) !void
         return e.pool.run(jobs[0]);
     }
     if (mapped != 0) e.pool.runMany(jobs[0..mapped]);
-    for (outputs[mapped..], start + mapped..) |out, id| try e.matrix(L.h, id, n, out);
+    for (outputs[mapped..], start + mapped..) |out, id| try e.matrix(L.h, id, e.block.inputs[0..n], out);
 }
 
 fn readNorms(e: *Engine, id: usize) !void {
@@ -185,18 +185,30 @@ pub fn project(e: *Engine, comptime stage: Schedule.Stage, l: usize, n: usize) !
     const id = L.base(l);
     const b = &e.block;
     switch (stage) {
-        .qkv => try e.projections(id + 1, n, &.{ flat(b.q), flat(b.k), flat(b.v), flat(b.gate) }),
-        .out => try e.matrix(L.q, id + 5, n, flat(b.temp)),
+        .out => try e.matrix(L.q, id + 5, b.inputs[0..n], flat(b.temp)),
         .ffn => try e.projections(id + 6, n, &.{ flat(b.swish), flat(b.up) }),
-        .down => try e.matrix(L.f, id + 8, n, flat(b.temp)),
-        .head => unreachable,
+        .down => try e.matrix(L.f, id + 8, b.inputs[0..n], flat(b.temp)),
+        .qkv, .head => unreachable,
     }
     e.lap(comptime @field(Profile.Stage, @tagName(stage)));
 }
 
-pub fn attend(e: *Engine, l: usize, n: usize) !void {
+pub fn attend(e: *Engine, l: usize, batch: usize, n: usize) !void {
     const b = &e.block;
-    try e.cache.applyBatch(l, e.pos, b.rope[0..n], b.q[0..n], b.k[0..n], b.v[0..n], b.gate[0..n]);
+    const id = L.base(l);
+    e.lap(.norm);
+    if (n == batch) {
+        try e.projections(id + 1, n, &.{ flat(b.q), flat(b.k), flat(b.v), flat(b.gate) });
+    } else {
+        // Preserve file order. Query and gate share the suffix, K and V
+        // share the full batch. Never interleave different inputs together.
+        const suffix = b.inputs[batch - n .. batch];
+        if (n != 0) try e.matrix(L.h, id + 1, suffix, flat(b.q));
+        try e.projections(id + 2, batch, &.{ flat(b.k), flat(b.v) });
+        if (n != 0) try e.matrix(L.h, id + 4, suffix, flat(b.gate));
+    }
+    e.lap(.qkv);
+    try e.cache.applyBatch(l, e.pos, b.rope[0..batch], b.q[0..n], b.k[0..batch], b.v[0..batch], b.gate[0..n]);
     if (L.local(l)) e.lap(.local) else e.lap(.global);
 }
 
@@ -217,7 +229,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
         .logits => 1,
     };
     const n = ids.len;
-    if (n == 0 or n > e.block.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
+    if (n == 0 or outputs > n or n > e.block.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
     e.use(n);
     try e.weights.start(1, outputs != 0);
     defer e.weights.endTarget();
@@ -256,7 +268,7 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     e.block.finish(outputs);
     e.lap(.norm);
     if (output == .logits) {
-        try e.matrix(L.h, L.last + 1, 1, output.logits);
+        try e.matrix(L.h, L.last + 1, e.block.inputs[0..1], output.logits);
     } else try e.vocabulary(outputs, if (e.sampler.seed == null) 1 else Sampler.k);
 }
 
@@ -275,7 +287,7 @@ pub fn vocabulary(e: *Engine, n: usize, limit: usize) !void {
     var off: usize = 0;
     while (off < s.len) {
         const bytes = try e.weights.take(id, off);
-        var j = e.job(L.h, s, bytes, n, &.{});
+        var j = e.job(L.h, s, bytes, e.block.inputs[0..n], &.{});
         j.head = .{ .partial = partial, .first = off / (L.h / 256 * 132), .dump = e.dump };
         e.pool.run(j);
         e.weights.release(id);

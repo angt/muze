@@ -245,7 +245,7 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         const block = ids[e.pos..end];
         try e.forward(block, if (end == ids.len) .{ .rank = 1 } else .none);
         if (trace) |b| b.result.prompt.passes += 1;
-        if (draft) |d| d.record(&e, block.len);
+        if (draft) |d| d.recordPrompt(&e, block.len, ids.len);
     }
     if (o.count > 1 and e.weights.useLocks()) {
         const start = if (trace != null) Io.Timestamp.now(io, .awake) else undefined;

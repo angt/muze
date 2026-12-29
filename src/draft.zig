@@ -310,9 +310,24 @@ fn layerHistory(d: *Draft, l: usize) History {
     return .{ .items = d.history[l * n ..][0..n] };
 }
 
+// The first draft query includes itself in the sliding window.
+// Advance the absolute position even for a fully expired prompt block.
+fn expired(pos: usize, n: usize, prompt: usize) usize {
+    return @min(n, (prompt -| (L.window - 1)) -| pos);
+}
+
+pub fn recordPrompt(d: *Draft, e: *E, n: usize, prompt: usize) void {
+    d.recordFrom(e, n, expired(d.count, n, prompt));
+}
+
 pub fn record(d: *Draft, e: *E, n: usize) void {
+    d.recordFrom(e, n, 0);
+}
+
+fn recordFrom(d: *Draft, e: *E, n: usize, skip: usize) void {
     std.debug.assert(e.pos == d.count + n);
-    var off: usize = 0;
+    d.count += skip;
+    var off = skip;
     while (off < n) : (off += batch) {
         const len = @min(n - off, batch);
         e.use(len);
@@ -650,5 +665,27 @@ test "draft linear projections preserve ordered BF16 products at every width" {
     for (1..17) |n| {
         linear(&pool, weights, input, &out, n);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..n]), std.mem.sliceAsBytes(out[0..n]));
+    }
+}
+
+test "split prompts retain exactly the slots visible to the first draft" {
+    for ([_]usize{ 1, L.window - 1, L.window, L.window + 1, 2 * L.window + 81 }) |prompt| {
+        for ([_]usize{ 1, 31, 128, 512 }) |step| {
+            var slots: [L.window]usize = @splat(std.math.maxInt(usize));
+            var pos: usize = 0;
+            var written: usize = 0;
+            while (pos < prompt) {
+                const n = @min(step, prompt - pos);
+                const skip = expired(pos, n, prompt);
+                for (pos + skip..pos + n) |i| slots[i % L.window] = i;
+                written += n - skip;
+                pos += n;
+            }
+            try std.testing.expectEqual(@min(prompt, L.window - 1), written);
+            for (0..16) |b| {
+                const start = prompt + b + 1 -| L.window;
+                for (start..prompt) |i| try std.testing.expectEqual(i, slots[i % L.window]);
+            }
+        }
     }
 }

@@ -85,17 +85,13 @@ fn afterFfn(e: *Block, b: usize) void {
 }
 
 pub fn run(b: *Block, pool: *Pool, model: anytype, l: usize, batch: usize, outputs: usize) !void {
-    var n = batch;
-    Pool.tokens(pool, n, b, beforeAttention);
-    try model.project(.qkv, l, n);
-    try model.attend(l, n);
-
-    // Every KV is now saved. Only the requested suffix needs logits.
-    if (l + 1 == L.layers and outputs < n) {
-        if (outputs == 0) return;
-        @memmove(b.x[0..outputs], b.x[n - outputs .. n]);
-        @memmove(b.q[0..outputs], b.q[n - outputs .. n]);
-        n = outputs;
+    // Every row supplies KV. Only the ranked suffix needs a final residual.
+    const n = if (l + 1 == L.layers) outputs else batch;
+    Pool.tokens(pool, batch, b, beforeAttention);
+    try model.attend(l, batch, n);
+    if (n == 0) return;
+    if (n < batch) {
+        @memmove(b.x[0..n], b.x[batch - n .. batch]);
         model.use(n);
     }
     Pool.tokens(pool, n, b, afterAttention);
@@ -114,7 +110,7 @@ pub fn finish(b: *Block, outputs: usize) void {
     }
 }
 
-test "last layer saves every key before narrowing the residual and query" {
+test "last layer retains all KV inputs and pairs suffix queries with their residuals" {
     const Probe = struct {
         block: *Block,
         count: usize = 0,
@@ -123,13 +119,13 @@ test "last layer saves every key before narrowing the residual and query" {
             p.count = n;
         }
 
-        fn attend(p: *@This(), _: usize, n: usize) !void {
-            try std.testing.expectEqual(3, n);
-            for (p.block.q[0..n], 0..) |*q, i| q.* = @splat(@floatFromInt(i));
+        fn attend(p: *@This(), _: usize, batch: usize, n: usize) !void {
+            try std.testing.expectEqual(3, batch);
+            try std.testing.expect(n == 0 or n == 2);
+            for (p.block.q[0..n], batch - n..) |*q, i| q.* = @splat(@floatFromInt(i));
         }
 
         fn project(p: *@This(), comptime stage: @import("schedule.zig").Stage, _: usize, n: usize) !void {
-            if (stage == .qkv) return;
             try std.testing.expectEqual(p.count, n);
             try std.testing.expectEqual(2, n);
             if (stage == .ffn) @memset(flat(p.block.swish), 0) else @memset(flat(p.block.temp), 0);
