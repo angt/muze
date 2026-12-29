@@ -251,7 +251,70 @@ fn multiplyRows(j: *const Pool.Job, tile: usize, first: usize, comptime n: usize
     }
 }
 
+const linear_lanes = std.simd.suggestVectorLength(f32) orelse 1;
+const linear_tile = if (linear_lanes >= 16) 4 else 2;
+const linear_step = if (linear_lanes <= 4) 512 else 256;
+
+// Reuse a strip of inputs across all eight output rows. Each 16-lane
+// accumulator needs four NEON registers but only one AVX-512 register.
+fn tiled(j: *const Pool.Job, tile: usize) void {
+    comptime std.debug.assert(h % linear_step == 0);
+    const n = j.out.len / j.stride;
+    const data = std.mem.bytesAsSlice(u16, @as([]align(2) const u8, @alignCast(j.data)));
+    const block = data[tile * 8 * h ..][0 .. 8 * h];
+    var sums: [8][16]V = @splat(@splat(@splat(0)));
+    for (0..h / linear_step) |g| {
+        for (0..8 / linear_tile) |p| {
+            const row = p * linear_tile;
+            const weights = block[row * h ..];
+            const panel = sums[row..][0..linear_tile];
+            var b: usize = 0;
+            while (b + linear_tile <= n) : (b += linear_tile)
+                accumulate(linear_tile, weights, j.vectors, panel, g, b);
+            switch (n - b) {
+                inline 1...linear_tile - 1 => |tail| accumulate(tail, weights, j.vectors, panel, g, b),
+                else => {},
+            }
+        }
+    }
+    for (&sums, 0..) |*row, r| {
+        for (row[0..n], 0..) |sum, b| j.out[b * j.stride + tile * 8 + r] = @reduce(.Add, sum);
+    }
+}
+
+// Continue the same per-lane FMA chain across strips. Only the final
+// horizontal sum may combine lanes.
+inline fn accumulate(comptime cols: usize, weights: []const u16, x: []const f32, sums: *[linear_tile][16]V, group: usize, first: usize) void {
+    var acc: [linear_tile][cols]V = undefined;
+    inline for (&acc, sums) |*a, *row| a.* = row[first..][0..cols].*;
+    for (0..linear_step / 16) |i| {
+        const k = group * linear_step + i * 16;
+        inline for (&acc, 0..) |*a, r| {
+            const w = wide(weights[r * h + k ..][0..16].*);
+            inline for (a, first..) |*sum, b| {
+                const off = b * h + k;
+                sum.* = @mulAdd(V, w, x[off..][0..16].*, sum.*);
+            }
+        }
+    }
+    inline for (acc, sums) |a, *row| row[first..][0..cols].* = a;
+}
+
+fn useTile(comptime config: type, rows: usize, n: usize) bool {
+    if (!@hasDecl(config, "draft_tiles")) return false;
+    const mask = switch (rows) {
+        1664 => config.draft_tiles[0],
+        256 => config.draft_tiles[1],
+        else => return false,
+    };
+    return n <= 16 and mask & (@as(u32, 1) << @intCast(n)) != 0;
+}
+
 pub fn linear(pool: *Pool, weights: []const B, x: []E.State, y: anytype, n: usize) void {
+    linearWith(pool, weights, x, y, n, useTile(@import("tune"), weights.len, n));
+}
+
+pub fn linearWith(pool: *Pool, weights: []const B, x: []E.State, y: anytype, n: usize, use_tile: bool) void {
     const input = flat(x[0..n]);
     for (0..input.len / 16) |i| {
         const v = input[i * 16 ..][0..16];
@@ -263,7 +326,7 @@ pub fn linear(pool: *Pool, weights: []const B, x: []E.State, y: anytype, n: usiz
         .out = flat(y[0..n]),
         .stride = weights.len,
         .count = weights.len / 8,
-        .kernel = multiply,
+        .kernel = if (use_tile) tiled else multiply,
     });
 }
 
@@ -657,16 +720,16 @@ test "draft linear projections preserve ordered BF16 products at every width" {
     const a = std.testing.allocator;
     const input = try a.alloc(E.State, 16);
     defer a.free(input);
-    const weights = try a.alloc(B, 8);
+    const weights = try a.alloc(B, 16);
     defer a.free(weights);
     var rng = std.Random.DefaultPrng.init(1234);
     for (flat(input)) |*v| v.* = rng.random().float(f32) - 0.5;
     for (weights) |*w| for (w) |*v| {
-        v.* = le(@as(u16, 0x3f00) + rng.random().int(u8));
+        v.* = le(0x3c00 | (rng.random().int(u16) & 0x83ff));
     };
     var pool: Pool = .{ .io = std.testing.io };
-    var out: [16][8]f32 = undefined;
-    var want: [16][8]f32 = undefined;
+    var out: [16][16]f32 = undefined;
+    var want: [16][16]f32 = undefined;
     for (input, &want) |*x, *row| {
         for (row, weights) |*v, *w| {
             var sum: V = @splat(0);
@@ -677,10 +740,23 @@ test "draft linear projections preserve ordered BF16 products at every width" {
             v.* = @reduce(.Add, sum);
         }
     }
-    for (1..17) |n| {
-        linear(&pool, weights, input, &out, n);
+    for (1..17) |n| for ([_]bool{ false, true }) |use_tile| {
+        linearWith(&pool, weights, input, &out, n, use_tile);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..n]), std.mem.sliceAsBytes(out[0..n]));
-    }
+    };
+}
+
+test "BF16 selection keeps the two shapes and cross builds independent" {
+    const config = struct {
+        pub const draft_tiles = [2]u32{ 0x10020, 0x10 };
+    };
+    try std.testing.expect(!useTile(config, 1664, 4));
+    try std.testing.expect(useTile(config, 256, 4));
+    try std.testing.expect(useTile(config, 1664, 5));
+    try std.testing.expect(useTile(config, 1664, 16));
+    try std.testing.expect(!useTile(config, 256, 5));
+    try std.testing.expect(!useTile(config, 8, 5));
+    try std.testing.expect(!useTile(struct {}, 1664, 5));
 }
 
 test "draft convolution preserves both taps and the residual in order" {

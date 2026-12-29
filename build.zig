@@ -39,7 +39,29 @@ pub fn build(b: *std.Build) void {
         b.step("tune", "Probe and benchmark this host").dependOn(&run.step);
         break :blk output;
     } else b.path("src/cross.zig");
-    b.getInstallStep().dependOn(&b.addInstallFile(config, "tune_config.zig").step);
+    // Compile the BF16 probe against the selected worker schedule.
+    const draft_config = if (target.query.isNative()) blk: {
+        const probe = b.addExecutable(.{
+            .name = "muze-draft-probe",
+            .use_llvm = true,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/draft_probe.zig"),
+                .target = target,
+                .optimize = .fast,
+                .strip = true,
+            }),
+        });
+        probe.root_module.addImport("tune", b.createModule(.{ .root_source_file = config }));
+        const run = b.addRunArtifact(probe);
+        run.has_side_effects = true;
+        const output = run.addOutputFileArg2("tune_config.zig", .{});
+        run.addDirectoryArg(.cache_root);
+        run.addFileArg(config);
+        run.addArg(if (frozen) "frozen" else if (force) "retune" else "auto");
+        if (b.top_level_steps.get("tune")) |step| step.step.dependOn(&run.step);
+        break :blk output;
+    } else config;
+    b.getInstallStep().dependOn(&b.addInstallFile(draft_config, "tune_config.zig").step);
 
     const xet = b.dependency("xet", .{
         .target = target,
@@ -53,7 +75,7 @@ pub fn build(b: *std.Build) void {
     });
     mod.addImport("xet", xet.module("xet"));
     mod.addImport("tune", b.createModule(.{
-        .root_source_file = config,
+        .root_source_file = draft_config,
     }));
     const exe = b.addExecutable(.{
         .name = "muze",
