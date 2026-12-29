@@ -80,6 +80,17 @@ const Pick = extern struct {
         return .{ .dot = q4.Dot.native(p.bytes), .mode = p.mode, .workers = p.workers, .rows = p.rows, .prefetch = p.prefetch };
     }
 
+    // Runtime falls back to stripe4 below the prompt threshold. Apply it
+    // to both the phase and its overrides without changing the saved plan.
+    fn forBatch(p: Pick, profile: Profile, n: usize) struct { Pick, Profile } {
+        if (n >= q4.min_prefill) return .{ p, profile };
+        var pick = p;
+        pick.mode = p.kernel().short().mode;
+        var short = profile;
+        for (&short.jobs) |*job| job.* = job.short();
+        return .{ pick, short };
+    }
+
     fn emit(p: Pick, w: *Io.Writer, name: []const u8, profile: Profile) !void {
         // Keep a stripe kernel for an existing Q2 file if the build picked Q1.
         const mode: Mode = if (p.mode != .planar) p.mode else if (p.bytes == 64) .stripe4 else .stripe2;
@@ -199,6 +210,13 @@ const Plan = extern struct {
         var pick = if (p.cutoff == 2) p.prompt else p.decode;
         pick.attention = p.pair;
         return pick;
+    }
+
+    fn verifier(p: *const Plan, n: usize) ?Kernel {
+        for (Schedule.widths, p.verify) |width, job| {
+            if (n == width and job.workers != 0) return job;
+        }
+        return null;
     }
 
     fn calibrated(p: Plan) bool {
@@ -387,6 +405,7 @@ const Fixture = struct {
     head_data: []const u8,
     once: bool = false,
     profile: Profile = .{},
+    down5_rows: u8 = 0,
 
     fn init(a: std.mem.Allocator) !Fixture {
         const data = try a.alignedAlloc(u8, .@"64", 3 * size + projection + qkv);
@@ -447,6 +466,7 @@ const Fixture = struct {
         }
         const head = f.profile.get(.head, base);
         l.head = buildJob(L.h, true, head, if (tile) |r| L.tileRows(L.vocab, r) else null, f.head_data, f.x[0..n], &.{}, L.vocab);
+        Schedule.limitDown5(&l.jobs[7], f.down5_rows);
         l.tops = f.tops;
         return l;
     }
@@ -569,17 +589,21 @@ fn tunePrefetch(pool: *Pool, f: Fixture, pick: Pick) Trial {
 // total time on both sides, so a noisy win at one width cannot force a switch.
 fn crossover(fixture: Fixture, pool: *Pool, plan: Plan) u8 {
     var f = fixture;
+    f.down5_rows = plan.down5_rows;
     var delta: i64 = 0;
     var best: i64 = 0;
     var cutoff: u8 = 2;
     for (2..17) |n| {
+        // The cutoff cannot change a dedicated projection. The final
+        // paired graph comparison still includes attention at every width.
+        if (plan.verifier(n) != null) continue;
         f.batches = &.{@intCast(n)};
-        pool.use(plan.decode.workers);
-        f.profile = if (n == 2) plan.profiles[1] else plan.profiles[0];
-        delta += f.measure(pool, plan.decode, true);
-        pool.use(plan.prompt.workers);
-        f.profile = if (n == 2) plan.profiles[1] else plan.profiles[2];
-        delta -= f.measure(pool, plan.prompt, true);
+        const decode, f.profile = plan.decode.forBatch(if (n == 2) plan.profiles[1] else plan.profiles[0], n);
+        pool.use(decode.workers);
+        delta += f.measure(pool, decode, true);
+        const prompt, f.profile = plan.prompt.forBatch(if (n == 2) plan.profiles[1] else plan.profiles[2], n);
+        pool.use(prompt.workers);
+        delta -= f.measure(pool, prompt, true);
         if (delta < best) {
             best = delta;
             cutoff = @intCast(n + 1);
@@ -713,21 +737,17 @@ const Graph = struct {
 
     pub fn use(g: *Graph, n: usize) void {
         const phase: usize = if (n == 2) 1 else if (n < g.plan.cutoff) 0 else 2;
-        g.pick = switch (phase) {
+        const pick = switch (phase) {
             0 => g.plan.decode,
             1 => g.plan.pairPick(),
             else => g.plan.prompt,
         };
         var f = g.f;
-        f.profile = g.plan.profiles[phase];
+        f.down5_rows = g.plan.down5_rows;
+        g.pick, f.profile = pick.forBatch(g.plan.profiles[phase], n);
         g.teams = f.profile.teams;
         var kernel = g.pick.kernel();
-        if (n < q4.min_prefill) {
-            kernel = kernel.short();
-            for (&f.profile.jobs) |*job| job.* = job.short();
-        }
-        for (Schedule.widths, g.plan.verify) |width, job| {
-            if (n != width or job.workers == 0) continue;
+        if (g.plan.verifier(n)) |job| {
             f.profile.jobs = @splat(.{});
             kernel = job;
             g.pick.workers = job.workers;
@@ -736,7 +756,6 @@ const Graph = struct {
         g.work = f.layer(kernel, n);
         const b = &g.block;
         g.work.setBatch(b.inputs[0..n]);
-        Schedule.limitDown5(&g.work.jobs[7], g.plan.down5_rows);
         const out = .{ b.q, b.k, b.v, b.gate, b.temp, b.swish, b.up, b.temp };
         inline for (&g.work.jobs, out) |*j, y| j.out = Block.flat(y);
     }
@@ -1113,10 +1132,10 @@ fn tuneStages(tests: *Paired, h: *const Host, g: *Graph, teams: []const usize) !
     const batches_used = [_]usize{ 1, 2, plan.batch };
     const f = g.f;
     inline for (Schedule.phases, 0..) |phase, i| {
-        const base = picks[i].kernel();
-        pool.use(base.workers);
         const n = batches_used[i];
-        const old = plan.profiles[i];
+        const pick, const old = picks[i].forBatch(plan.profiles[i], n);
+        const base = pick.kernel();
+        pool.use(base.workers);
         var next = old;
         inline for (Schedule.stages, 0..) |stage, j| {
             if (i == 2 and stage == .head) continue;
@@ -2273,4 +2292,39 @@ test "only sustained drift justifies adjusting the winning schedule" {
     try std.testing.expectEqual(.off, final.method(&final, null));
     try std.testing.expectEqual(.off, final.method(&early, &late));
     try std.testing.expectEqual(.direct, early.method(&final, null));
+}
+
+test "screen short phases with the same kernels as the graph" {
+    const h = Host{ .performance = 8, .page = 4096 };
+    var p = Plan.initial(&h);
+    p.prompt.mode = .mm8_128;
+    p.prompt.bytes = 16;
+    var profile = Profile{};
+    profile.jobs[0] = p.prompt.kernel();
+    profile.jobs[0].mode = .mm8_32;
+    profile.jobs[0].workers = 4;
+    profile.jobs[1] = p.decode.kernel();
+    profile.teams[0] = 3;
+    for ([_]usize{ 2, 4, 8, 16, q4.min_prefill - 1 }) |n| {
+        const pick, const short = p.prompt.forBatch(profile, n);
+        try std.testing.expectEqualDeep(p.prompt.kernel().short(), pick.kernel());
+        try std.testing.expectEqualDeep(profile.jobs[0].short(), short.jobs[0]);
+        try std.testing.expectEqualDeep(profile.jobs[1], short.jobs[1]);
+        try std.testing.expectEqualDeep(profile.teams, short.teams);
+        try std.testing.expectEqualDeep(Kernel{}, short.jobs[2]);
+    }
+    const pick, const full = p.prompt.forBatch(profile, q4.min_prefill);
+    try std.testing.expectEqualDeep(p.prompt, pick);
+    try std.testing.expectEqualDeep(profile, full);
+    try std.testing.expectEqual(Mode.mm8_32, full.jobs[0].mode);
+}
+
+test "only dedicated projection widths bypass crossover" {
+    const h = Host{ .performance = 8, .page = 4096 };
+    var p = Plan.initial(&h);
+    for (Schedule.widths, 0..) |width, i| {
+        p.verify = @splat(.{});
+        p.verify[i] = p.prompt.kernel();
+        for (2..17) |n| try std.testing.expectEqual(n == width, p.verifier(n) != null);
+    }
 }
