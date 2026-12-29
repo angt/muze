@@ -353,15 +353,30 @@ fn recordFrom(d: *Draft, e: *E, n: usize, skip: usize) void {
     }
 }
 
-fn convolve(d: *Draft, conv: *const Conv, x: []E.State, side: usize) void {
-    var n = x.len;
-    while (n > 0) {
-        n -= 1;
-        const w = &d.kernel[n][side];
-        const base = &conv.base[side];
-        for (&x[n], 0..) |*v, i| {
-            v.* *= A.fromBf(le(base[0][i])) + w[0][i / 16];
-            if (n != 0) v.* += x[n - 1][i] * (A.fromBf(le(base[1][i])) + w[1][i / 16]);
+// Each dynamic coefficient covers 16 channels. Reuse the BF16 taps for
+// two rows. Descend so an in-place write never clobbers the previous row.
+fn convolve(comptime side: usize, base: *const [2][2]B, kernel: []const Dynamic, input: []const E.State, out: []E.State) void {
+    var end = input.len;
+    while (end != 0) : (end -|= 2) {
+        for (0..groups) |g| {
+            const i = g * 16;
+            const a = wide(base[side][0][i..][0..16].*);
+            const b = wide(base[side][1][i..][0..16].*);
+            var current: V = input[end - 1][i..][0..16].*;
+            inline for (0..2) |r| {
+                if (end > r) {
+                    const n = end - 1 - r;
+                    const w = &kernel[n][side];
+                    var y = current * (a + @as(V, @splat(w[0][g])));
+                    if (n != 0) {
+                        current = input[n - 1][i..][0..16].*;
+                        y += current * (b + @as(V, @splat(w[1][g])));
+                    }
+                    const dst = out[n][i..][0..16];
+                    if (side == 1) y = @as(V, dst.*) + y;
+                    dst.* = y;
+                }
+            }
         }
     }
 }
@@ -374,13 +389,13 @@ fn prepare(d: *Draft, e: *E, conv: *const Conv, n: usize) void {
     e.lap(.norm);
     linear(&e.pool, &conv.projection, e.block.temp, d.kernel, n);
     e.lap(.conv_proj);
-    d.convolve(conv, e.block.temp[0..n], 0);
+    const temp = e.block.temp[0..n];
+    convolve(0, &conv.base, d.kernel, temp, temp);
     e.lap(.conv);
 }
 
 fn finish(d: *Draft, e: *E, conv: *const Conv, n: usize) void {
-    d.convolve(conv, e.block.temp[0..n], 1);
-    for (flat(e.block.x[0..n]), flat(e.block.temp[0..n])) |*x, v| x.* += v;
+    convolve(1, &conv.base, d.kernel, e.block.temp[0..n], e.block.x[0..n]);
     e.lap(.conv);
 }
 
@@ -665,6 +680,38 @@ test "draft linear projections preserve ordered BF16 products at every width" {
     for (1..17) |n| {
         linear(&pool, weights, input, &out, n);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want[0..n]), std.mem.sliceAsBytes(out[0..n]));
+    }
+}
+
+test "draft convolution preserves both taps and the residual in order" {
+    var base: [2][2]B = undefined;
+    var kernel: [3]Dynamic = undefined;
+    var src: [3]E.State = undefined;
+    var residual: [3]E.State = undefined;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+    for (&base) |*pair| {
+        for (pair) |*tap| {
+            for (tap) |*v| v.* = le((rng.int(u16) & 0x83ff) | 0x3c00);
+        }
+    }
+    for (flat(&kernel)) |*v| v.* = rng.float(f32) - 0.5;
+    for (flat(&src)) |*v| v.* = rng.float(f32) - 0.5;
+    for (flat(&residual)) |*v| v.* = rng.float(f32) - 0.5;
+
+    inline for (0..2) |side| {
+        var got = if (side == 0) src else residual;
+        var want: [3]E.State = undefined;
+        for (&want, 0..) |*row, n| {
+            const w = &kernel[n][side];
+            for (row, 0..) |*v, i| {
+                v.* = src[n][i] * (A.fromBf(le(base[side][0][i])) + w[0][i / 16]);
+                if (n != 0) v.* += src[n - 1][i] * (A.fromBf(le(base[side][1][i])) + w[1][i / 16]);
+                if (side == 1) v.* = residual[n][i] + v.*;
+            }
+        }
+        convolve(side, &base, &kernel, if (side == 0) &got else &src, &got);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&got));
     }
 }
 
