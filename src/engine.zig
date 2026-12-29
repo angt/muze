@@ -17,6 +17,11 @@ pub const State = Block.State;
 pub const Ffn = Block.Ffn;
 pub const flat = Block.flat;
 pub const Feature = [5]State;
+pub const Session = @import("session.zig");
+
+test {
+    _ = Session;
+}
 
 weights: Weights,
 cache: Cache,
