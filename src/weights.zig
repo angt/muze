@@ -46,6 +46,9 @@ page_ins: usize = 0,
 target_end: ?usize = null,
 slots: [2]Slot = @splat(.{}),
 reader: ?std.Thread = null,
+second: ?std.Thread = null,
+trials: [16]ReaderTrial = @splat(.{}),
+sample: ?struct { width: usize, start: Io.Timestamp } = null,
 cancel: std.atomic.Value(bool) = .init(false),
 index: usize = 0,
 read_bytes: usize = 0,
@@ -76,6 +79,10 @@ pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, bud
 }
 
 fn split(w: *Weights, budget: usize) void {
+    const previous = w.mapped;
+    defer if (w.mapped != previous) {
+        w.trials = @splat(.{});
+    };
     // Stream outputs and down first. With a larger draft shortfall,
     // split only the SwiGLU pairs we need to, keeping QKV together.
     const gap = scan_bytes -| budget;
@@ -247,7 +254,12 @@ fn adjusted(mapped: usize, missing: usize, repeated: usize) usize {
 // DFlash reads its own weights and the shared head between target scans.
 // Those faults say nothing about whether the target layers stayed resident.
 pub fn endTarget(w: *Weights) void {
+    const sample = w.sample;
     w.stop();
+    if (sample) |t| {
+        const ns = t.start.untilNow(w.io, .awake).toNanoseconds();
+        w.trials[t.width - 1].record(@intCast(@max(0, ns)));
+    }
     if (w.draft and w.automatic != null) w.target_end = host.pageIns();
 }
 
@@ -412,15 +424,63 @@ pub fn embed(w: *const Weights, id: u32, out: *[L.h]f32) !void {
 const final_query = L.base(L.layers - 1) + 1;
 const kv_end = final_query + 3;
 
+// Use real target scans in both orders. The device and its current load
+// are unknown at build time. Keep one reader unless both pairs save over 3%.
+const ReaderTrial = struct {
+    times: [3]u64 = @splat(0),
+    count: u8 = 0,
+    dual: bool = false,
+
+    fn wins(one: u64, two: u64) bool {
+        return @as(u128, two) * 100 < @as(u128, one) * 97;
+    }
+
+    fn record(t: *ReaderTrial, ns: u64) void {
+        if (ns == 0) {
+            t.* = .{ .count = 4 };
+            return;
+        }
+        if (t.count < 3) {
+            t.times[t.count] = ns;
+            t.dual = t.count < 2;
+        } else {
+            const a, const b, const c = t.times;
+            t.dual = wins(a, b) and wins(ns, c);
+        }
+        t.count += 1;
+    }
+};
+
 pub fn start(w: *Weights, first: usize, logits: bool) !void {
+    return w.startPass(first, logits, 0);
+}
+
+pub fn startPass(w: *Weights, first: usize, logits: bool, width: usize) !void {
+    const before = w.mapped;
     if (first == 1) try w.adapt();
     const end: usize = if (!logits) kv_end else if (w.hot_head) L.last + 1 else L.parts.len;
     const start_id = @max(first, if (w.outputs == 0) w.cold else L.base(0) + 5);
     if (start_id >= end) return;
+
+    // Leave refills, tiny tails, prefill and head-only reads alone.
+    if (width != 0 and width <= w.trials.len and before == w.mapped and scan_bytes - w.mapped >= 4 * slab) {
+        const trial = &w.trials[width - 1];
+        if (trial.count < 4) w.sample = .{ .width = width, .start = Io.Timestamp.now(w.io, .awake) };
+        w.launch(start_id, end, trial.dual);
+        if (w.reader != null) return;
+        // A missing producer must never leave the consumer waiting for its slot.
+        w.sample = null;
+        trial.* = .{ .count = 4 };
+    }
+    w.launch(start_id, end, false);
+}
+
+fn launch(w: *Weights, first: usize, end: usize, dual: bool) void {
     w.index = 0;
     w.cancel.store(false, .release);
     for (&w.slots) |*s| s.* = .{ .bytes = s.bytes };
-    w.reader = std.Thread.spawn(.{}, produce, .{ w, start_id, end }) catch null;
+    w.reader = std.Thread.spawn(.{}, produce, .{ w, first, end, if (dual) @as(?usize, 0) else null }) catch return;
+    if (dual) w.second = std.Thread.spawn(.{}, produce, .{ w, first, end, @as(?usize, 1) }) catch return w.stop();
 }
 
 pub fn stop(w: *Weights) void {
@@ -428,7 +488,10 @@ pub fn stop(w: *Weights) void {
     w.cancel.store(true, .release);
     for (&w.slots) |*s| s.free.set(w.io);
     thread.join();
+    if (w.second) |t| t.join();
+    w.second = null;
     w.reader = null;
+    w.sample = null;
 }
 
 fn chunk(w: *const Weights, s: L.Section) usize {
@@ -439,7 +502,7 @@ fn chunk(w: *const Weights, s: L.Section) usize {
     return slab / step * step;
 }
 
-fn produce(w: *Weights, first: usize, end: usize) void {
+fn produce(w: *Weights, first: usize, end: usize, lane: ?usize) void {
     host.place(tune.reader, true);
     var i: usize = 0;
     for (L.parts[first..end], first..) |s, id| {
@@ -447,11 +510,19 @@ fn produce(w: *Weights, first: usize, end: usize) void {
         var pos = s.start;
         const step = w.chunk(s);
         while (pos < s.end()) {
-            const slot = &w.slots[i % 2];
+            // With two producers each owns one slot. Both walk the same
+            // schedule, including interleaved mappings and short tails.
+            const n = @min(s.end() - pos, step);
+            const index = i % 2;
+            i += 1;
+            if (lane != null and lane.? != index) {
+                pos += n;
+                continue;
+            }
+            const slot = &w.slots[index];
             slot.free.waitUncancelable(w.io);
             slot.free.reset();
             if (w.cancel.load(.acquire)) return;
-            const n = @min(s.end() - pos, step);
             // A device can require stricter alignment or reject direct I/O.
             // On a partial read retry the entire slab through the regular fd.
             const bypass = if (os == .linux and w.direct != null) blk: {
@@ -469,7 +540,6 @@ fn produce(w: *Weights, first: usize, end: usize) void {
                 _ = linux.fadvise(w.file.handle, @intCast(pos), @intCast(n), linux.POSIX_FADV.DONTNEED);
             }
             pos += n;
-            i += 1;
         }
     }
 }
@@ -796,19 +866,23 @@ test "interleaved reads follow the same order as the layer loop" {
     defer w.deinit();
     if (w.mapping == null) return error.SkipZigTest;
     for (0..L.layers) |l| try file.writePositionalAll(io, &.{@intCast(l)}, L.parts[L.base(l) + 5].start);
-    try w.start(1, true);
-    defer w.stop();
-    for (0..L.layers) |l| {
-        const id = L.base(l) + 5;
-        var off: usize = 0;
-        while (off < output.len) {
-            const bytes = try w.take(id, off);
-            if (off == 0) try std.testing.expectEqual(l, bytes[0]);
-            off += bytes.len;
-            w.release(id);
+    for ([_]bool{ false, true }) |dual| {
+        w.read_bytes = 0;
+        if (dual) w.launch(L.base(0) + 5, L.last + 1, true) else try w.start(1, true);
+        defer w.stop();
+        try std.testing.expectEqual(dual, w.second != null);
+        for (0..L.layers) |l| {
+            const id = L.base(l) + 5;
+            var off: usize = 0;
+            while (off < output.len) {
+                const bytes = try w.take(id, off);
+                if (off == 0) try std.testing.expectEqual(l, bytes[0]);
+                off += bytes.len;
+                w.release(id);
+            }
         }
+        try std.testing.expectEqual(3 * output.len, w.read_bytes);
     }
-    try std.testing.expectEqual(3 * output.len, w.read_bytes);
 }
 
 test "one map covers embeddings and the draft head while cold layers stream" {
@@ -898,18 +972,21 @@ test "a multi-slab down projection keeps tile boundaries and a short tail" {
             try f.writePositionalAll(io, &.{tag}, s.start + pos);
             try f.writePositionalAll(io, &.{~tag}, s.start + @min(pos + step, s.len) - 1);
         }
-        try w.start(id, false);
-        pos = 0;
-        while (pos < s.len) {
-            const bytes = try w.take(id, pos);
-            const tag: u8 = @intCast(pos / step + 1);
-            try std.testing.expectEqual(@min(s.len - pos, step), bytes.len);
-            try std.testing.expectEqual(tag, bytes[0]);
-            try std.testing.expectEqual(~tag, bytes[bytes.len - 1]);
-            pos += bytes.len;
-            w.release(id);
+        for ([_]bool{ false, true }) |dual| {
+            if (dual) w.launch(id, id + 1, true) else try w.start(id, false);
+            try std.testing.expectEqual(dual, w.second != null);
+            pos = 0;
+            while (pos < s.len) {
+                const bytes = try w.take(id, pos);
+                const tag: u8 = @intCast(pos / step + 1);
+                try std.testing.expectEqual(@min(s.len - pos, step), bytes.len);
+                try std.testing.expectEqual(tag, bytes[0]);
+                try std.testing.expectEqual(~tag, bytes[bytes.len - 1]);
+                pos += bytes.len;
+                w.release(id);
+            }
+            w.stop();
         }
-        w.stop();
     }
 }
 
@@ -933,4 +1010,56 @@ test "a streamed prompt without logits skips the final query and gate" {
         w.release(id);
     }
     try std.testing.expectEqual(L.parts[final_query + 1].len + L.parts[final_query + 2].len, w.read_bytes);
+}
+
+test "a second reader must win in both orders at the same width and mapping" {
+    var w: Weights = .{ .io = std.testing.io, .file = undefined, .packed_rows = 128 };
+    const t = &w.trials[0];
+    for ([_]u64{ 100, 84, 85, 100 }, [_]bool{ false, true, true, false }) |ns, dual| {
+        try std.testing.expectEqual(dual, t.dual);
+        t.record(ns);
+    }
+    try std.testing.expect(t.dual and t.count == 4);
+    try std.testing.expectEqual(0, w.trials[1].count);
+    w.split(scan_bytes);
+    try std.testing.expect(!t.dual and t.count == 0);
+    try w.startPass(1, true, 1);
+    try std.testing.expect(w.reader == null and w.second == null and w.sample == null);
+    w.endTarget();
+    for ([_][4]u64{
+        .{ 100, 75, 101, 100 },
+        .{ 100, 97, 80, 100 },
+        .{ 100, 100, 100, 100 },
+        .{ 100, 110, 110, 100 },
+    }) |times| {
+        var test_trial: ReaderTrial = .{};
+        for (times) |ns| test_trial.record(ns);
+        try std.testing.expect(!test_trial.dual);
+    }
+}
+
+test "a failed second slot cancels both readers and discards the timing" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const f = try dir.dir.createFile(io, "short", .{ .read = true });
+    defer f.close(io);
+    try f.setLength(io, L.parts[1].end());
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = try init(arena.allocator(), io, f, 128, 0, false);
+    defer w.deinit();
+    w.trials[0].record(100);
+    try w.startPass(1, true, 1);
+    try std.testing.expect(w.second != null and w.sample != null);
+    _ = try w.take(1, 0);
+    w.release(1);
+    try std.testing.expectError(error.ShortRead, w.take(2, 0));
+    w.stop();
+    w.endTarget();
+    try std.testing.expect(w.reader == null and w.second == null and w.trials[0].count == 1);
+    try w.start(1, false);
+    try std.testing.expect(w.second == null and w.sample == null);
+    _ = try w.take(1, 0);
+    w.release(1);
 }

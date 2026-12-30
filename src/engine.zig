@@ -228,6 +228,16 @@ pub const Output = union(enum) {
 // One storage pass serves a causal batch. Time bounds within
 // each attention job ensure that no token can see later prompt tokens.
 pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
+    return e.runPass(ids, output, 0);
+}
+
+// A one-row prompt tail also requests one rank. Only decode should
+// contribute to the reader trial for that width.
+pub fn verifyBatch(e: *Engine, ids: []const u32) !void {
+    return e.runPass(ids, .{ .rank = ids.len }, ids.len);
+}
+
+fn runPass(e: *Engine, ids: []const u32, output: Output, width: usize) !void {
     const outputs = switch (output) {
         .none => 0,
         .rank => |count| count,
@@ -236,8 +246,9 @@ pub fn forward(e: *Engine, ids: []const u32, output: Output) !void {
     const n = ids.len;
     if (n == 0 or outputs > n or n > e.block.x.len or e.pos + n > e.cache.capacity) return error.ContextExceeded;
     e.use(n);
-    try e.weights.start(1, outputs != 0);
+    try e.weights.startPass(1, outputs != 0, width);
     defer e.weights.endTarget();
+    errdefer e.weights.stop();
     e.lap(.setup);
     // Independent prompt lookups can fault on different embedding pages.
     // Validate before dispatch so workers need no error channel.

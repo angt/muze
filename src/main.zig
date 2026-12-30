@@ -356,7 +356,7 @@ fn generate(a: std.mem.Allocator, io: Io, file: Io.File, head: L.Header, o: Opti
         proposed += available - 1;
         passes += 1;
         const start = if (trace) |b| b.begin(&e, .target, available) else if (auto) Io.Timestamp.now(io, .awake) else undefined;
-        try e.forward(block[0..available], .{ .rank = available });
+        try e.verifyBatch(block[0..available]);
         if (auto or trace != null) {
             const elapsed = if (trace) |b| b.end(&e, .target, start) else start.untilNow(io, .awake);
             if (auto) timing.record(e.weights.mapped, available, elapsed.toMicroseconds());
