@@ -53,6 +53,7 @@ cancel: std.atomic.Value(bool) = .init(false),
 index: usize = 0,
 read_bytes: usize = 0,
 wait_ns: ?u64 = null,
+prefill: ?[]align(L.page) u8 = null,
 
 pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, packed_rows: usize, budget: usize, draft: bool) !Weights {
     var w: Weights = .{ .io = io, .file = file, .packed_rows = packed_rows, .draft = draft };
@@ -455,6 +456,46 @@ pub fn start(w: *Weights, first: usize, logits: bool) !void {
     return w.startPass(first, logits, 0);
 }
 
+// A full mapping can still be cold on its first visit. Use one cached
+// reader for that pass only, leaving the pages available for the next one.
+pub fn bufferPrefill(w: *Weights, logits: bool) void {
+    if (os != .macos and os != .linux) return;
+    if (w.automatic == null or w.draft or w.passes != 1 or w.cold != L.parts.len or
+        w.restore != scan_bytes or w.slots[0].bytes.len != 0) return;
+
+    // One resident page is enough to skip the survey on a warm start.
+    const page = std.heap.pageSize();
+    const off = std.mem.alignBackward(usize, down.start + down.len / 2, page);
+    var status: [4]u8 = undefined;
+    std.posix.mincore(@alignCast(w.mapping.?.memory.ptr + off), page, &status) catch return;
+    if (status[0] & 1 != 0) return;
+    const missing = w.missingBytes(false) orelse return;
+    // Require a mostly cold scan. Recheck room for both temporary slots
+    // against the fixed budget as well as the file-cache allowance.
+    if (missing >= scan_bytes * 7 / 8) w.startBuffered(logits, host.memory(w.io));
+}
+
+fn startBuffered(w: *Weights, logits: bool, plan: host.Plan) void {
+    const fixed = w.automatic.?.fixed +| 2 * slab;
+    if (!plan.fits(fixed, fixed +| scan_bytes)) return;
+    // Do not call streaming(): its uncached I/O would defeat the refill.
+    const buf = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(L.page), 2 * slab) catch return;
+    w.prefill = buf;
+    w.slots[0].bytes = buf[0..slab];
+    w.slots[1].bytes = buf[slab..];
+    w.cold = 1;
+    w.launch(1, if (logits) L.parts.len else kv_end, false);
+    if (w.reader == null) w.finishBuffered();
+}
+
+fn finishBuffered(w: *Weights) void {
+    std.heap.page_allocator.free(w.prefill.?);
+    w.prefill = null;
+    w.slots = @splat(.{});
+    w.index = 0;
+    w.cold = L.parts.len;
+}
+
 pub fn startPass(w: *Weights, first: usize, logits: bool, width: usize) !void {
     const before = w.mapped;
     if (first == 1) try w.adapt();
@@ -492,6 +533,7 @@ pub fn stop(w: *Weights) void {
     w.second = null;
     w.reader = null;
     w.sample = null;
+    if (w.prefill != null) w.finishBuffered();
 }
 
 fn chunk(w: *const Weights, s: L.Section) usize {
@@ -536,7 +578,7 @@ fn produce(w: *Weights, first: usize, end: usize, lane: ?usize) void {
                 return;
             };
             slot.ready.set(w.io);
-            if (os == .linux and !bypass) {
+            if (os == .linux and !bypass and w.prefill == null) {
                 _ = linux.fadvise(w.file.handle, @intCast(pos), @intCast(n), linux.POSIX_FADV.DONTNEED);
             }
             pos += n;
@@ -988,6 +1030,70 @@ test "a multi-slab down projection keeps tile boundaries and a short tail" {
             w.stop();
         }
     }
+}
+
+test "a buffered first scan pays for both slots and restores the mapping on early stop" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const f = try dir.dir.createFile(io, "sparse", .{ .read = true });
+    defer f.close(io);
+    try f.setLength(io, head.end());
+    try f.writePositionalAll(io, "norm", begin);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var w = try init(arena.allocator(), io, f, 128, scan_bytes, false);
+    defer w.deinit();
+    if (w.mapping == null) return error.SkipZigTest;
+    const fixed = 8 << 20;
+    w.automatic = .{ .allocator = arena.allocator(), .fixed = fixed };
+    // A cached down projection leaves the first pass on the mapped path.
+    const off = std.mem.alignBackward(usize, down.start + down.len / 2, std.heap.pageSize());
+    try f.writePositionalAll(io, "x", off);
+    try w.startPass(1, false, 0);
+    w.bufferPrefill(false);
+    try std.testing.expect(w.prefill == null and w.reader == null and w.isMapped(1));
+    w.endTarget();
+
+    const need = fixed + 2 * slab;
+    var plan = host.Plan{ .available = need, .budget = need - 1, .file_limit = need + scan_bytes };
+    w.startBuffered(false, plan);
+    try std.testing.expect(w.prefill == null and w.reader == null and w.isMapped(1));
+    plan.budget = need;
+    plan.file_limit -= 1;
+    w.startBuffered(false, plan);
+    try std.testing.expect(w.prefill == null and w.reader == null and w.isMapped(1));
+    plan.file_limit += 1;
+    w.startBuffered(false, plan);
+    try std.testing.expect(w.reader != null and w.second == null and !w.isMapped(1));
+    try std.testing.expectEqualStrings("norm", (try w.take(1, 0))[0..4]);
+    w.release(1);
+    w.endTarget();
+    try std.testing.expect(w.reader == null and w.prefill == null and w.direct == null);
+    for (w.slots) |slot| try std.testing.expectEqual(0, slot.bytes.len);
+    try std.testing.expect(w.cold == L.parts.len and w.mapped == scan_bytes and w.low == scan_bytes);
+    try std.testing.expectEqualStrings("norm", (try w.take(1, 0))[0..4]);
+    try std.testing.expectEqual(L.parts[1].len, w.read_bytes);
+}
+
+test "a failed buffered read releases both slots before returning to mapped access" {
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const f = try dir.dir.createFile(io, "short", .{ .read = true });
+    defer f.close(io);
+    var w: Weights = .{ .io = io, .file = f, .packed_rows = 128 };
+    defer w.deinit();
+    w.split(scan_bytes);
+    w.automatic = .{ .allocator = std.testing.allocator, .fixed = 0 };
+    const room = scan_bytes + 2 * slab;
+    w.startBuffered(true, .{ .available = room, .budget = room, .file_limit = room });
+    try std.testing.expect(w.reader != null);
+    try std.testing.expectError(error.ShortRead, w.take(1, 0));
+    w.stop();
+    w.endTarget();
+    try std.testing.expect(w.prefill == null and w.reader == null and w.cold == L.parts.len);
+    for (w.slots) |slot| try std.testing.expectEqual(0, slot.bytes.len);
 }
 
 test "a streamed prompt without logits skips the final query and gate" {

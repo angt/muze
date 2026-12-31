@@ -249,6 +249,10 @@ fn runPass(e: *Engine, ids: []const u32, output: Output, width: usize) !void {
     try e.weights.startPass(1, outputs != 0, width);
     defer e.weights.endTarget();
     errdefer e.weights.stop();
+    // Only a real reduction in mapped weights changes the next batch.
+    const streamed = e.weights.cold < L.parts.len;
+    if (!streamed and e.pos == 0 and width == 0 and n >= q4.min_prefill)
+        e.weights.bufferPrefill(outputs != 0);
     e.lap(.setup);
     // Independent prompt lookups can fault on different embedding pages.
     // Validate before dispatch so workers need no error channel.
@@ -277,7 +281,7 @@ fn runPass(e: *Engine, ids: []const u32, output: Output, width: usize) !void {
             e.lap(.features);
         }
     }
-    if (e.weights.cold < L.parts.len) e.batch = e.block.x.len;
+    if (streamed) e.batch = e.block.x.len;
     e.pos += ids.len;
     if (outputs == 0) return;
     try e.readNorms(L.last);
